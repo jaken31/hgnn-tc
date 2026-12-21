@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 .venv/
 data/
+!src/hgnn_tc/data/
+!src/hgnn_tc/data/**
 logs/
 results/nsys/
 *.nsys-rep
