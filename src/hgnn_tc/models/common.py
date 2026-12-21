@@ -37,10 +37,11 @@ class GlobalLinearAttention(nn.Module):
         N, D = x.shape
         H, d = self.num_heads, self.head_dim
         inv_n = 1.0 / float(N)
-        
-        q = F.normalize(self.wq(x).view(N, H, d), p=2, dim=-1)
-        k = F.normalize(self.wk(x).view(N, H, d), p=2, dim=-1)
+
         v = self.wv(x).view(N, H, d)
+        q = F.normalize(self.wq(x).view(N, H, d), p=2, dim=-1).to(v.dtype)
+        k = F.normalize(self.wk(x).view(N, H, d), p=2, dim=-1).to(v.dtype)
+        
 
         q_h = q.transpose(0, 1)
         k_t = k.permute(1, 2, 0)
@@ -49,7 +50,7 @@ class GlobalLinearAttention(nn.Module):
         kv = torch.bmm(k_t, v_h) * inv_n
         num = torch.bmm(q_h, kv) + v_h * inv_n
 
-        k_sum = k_t.sum(dim=-1, keepdim=True) * inv_n
+        k_sum = k_t.sum(dim=-1, keepdim=True, dtype=v.dtype) * inv_n
         den = (torch.bmm(q_h, k_sum) + 1.0).clamp(min=1e-6)
 
         out = (num / den).transpose(0, 1).reshape(N, D)
