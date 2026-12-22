@@ -3,10 +3,10 @@
 #SBATCH --partition=gpu-short
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task=4
 #SBATCH --gres=gpu:h200:1
-#SBATCH --mem=96G
-#SBATCH --time=00:15:00
+#SBATCH --mem=60G
+#SBATCH --time=00:30:00
 #SBATCH --output=logs/%x_%j.out
 #SBATCH --error=logs/%x_%j.err
 
@@ -29,13 +29,22 @@ module load cuda/12.8.0
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 nsys --version
 
-# 1) Pre-build & cache all 3 anchor graphs once on /scratch
+# 1) Pre-build & verify all 3 anchor graphs (incl. CSR symmetry check) on /scratch
 uv run python -m hgnn_tc.data.graphs --build-all --cache-dir "$GRAPH_CACHE_DIR"
 
 # 2) Verify BF16 csr_spmm + fullgraph max-autotune on H200
 TORCH_LOGS="graph_breaks" uv run python -m hgnn_tc.ops.csr_spmm
 
-# 3) Verify nsys user-space trace + SQLite kernel audit on ogbn-arxiv DIFFormer-s (opt-level 2)
+# 3) Verify bench (amp_bf16 vs pure bf16), nsys trace (LD_PRELOAD fix + train_idx), and SQLite audit
+rm -f results/bench/smoke_bench.jsonl
+for PREC in amp_bf16 bf16; do
+  echo "=== BENCH SMOKE: ogbn-arxiv / difformer_s / opt-level 2 / $PREC ==="
+  uv run python -m hgnn_tc.bench.run_profile \
+    --graph ogbn-arxiv --model difformer_s --opt-level 2 \
+    --mode bench --precision "$PREC" --warmup 20 --steps 50 \
+    --out results/bench/smoke_bench.jsonl
+done
+
 nsys profile \
   --sample=none --cpuctxsw=none \
   --trace=cuda,nvtx \
@@ -53,7 +62,19 @@ nsys export --type=sqlite --force-overwrite=true \
 uv run python -m hgnn_tc.analysis.parse_nsys \
   --sqlite results/nsys/smoke_arxiv_difformer_r2.sqlite --audit
 
-# 4) Early ogbn-products VRAM gate (opt-level 1 BF16) across all 5 models
+# 4) Verify single-layer microbench (fusion_ceiling) across all 3 CSR models
+rm -f results/bench/smoke_microbench.jsonl
+for MODEL in difformer_s sgformer polynormer_gcn; do
+  for LVL in 1 2; do
+    echo "=== MICROBENCH: ogbn-arxiv / $MODEL / opt-level $LVL ==="
+    uv run python -m hgnn_tc.bench.run_profile \
+      --graph ogbn-arxiv --model "$MODEL" --opt-level "$LVL" \
+      --mode microbench --precision amp_bf16 \
+      --warmup 20 --steps 50 --out results/bench/smoke_microbench.jsonl
+  done
+done
+
+# 5) Early ogbn-products VRAM gate (opt-level 1, amp_bf16) across all 5 models
 rm -f results/bench/smoke_vram.jsonl
 for MODEL in difformer_s sgformer polynormer_gcn polynormer_gat exphormer; do
   echo "=== VRAM GATE: ogbn-products / $MODEL / opt-level 1 ==="
