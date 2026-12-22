@@ -153,32 +153,38 @@ class Polynormer(nn.Module):
         )
         self.out_proj = nn.Linear(hidden_dim, out_dim)
 
+    def forward_local_layer(
+        self, i: int, x: torch.Tensor, *graph_args: torch.Tensor 
+    ) -> torch.Tensor:
+        local_nvtx = "Sparse-Attn" if self.local_type == "gat" else "SpMM"
+        h = F.relu(self.h_lins[i](x))
+        with nvtx_range(local_nvtx):
+            if self.local_type == "gat" or self.opt_level == 0:
+                assert self.local_convs is not None
+                msg = self.local_convs[i](x, graph_args[0])
+            else:
+                assert self.local_lins is not None
+                crow, col, val, t_crow, t_col, t_val = graph_args
+                msg = spmm_tensors(
+                    crow, col, val, t_crow, t_col, t_val, self.local_lins[i](x)
+                )
+        
+        x = msg + self.lins[i](x)
+        if self.post_bns is not None:
+            x = self.post_bns[i](x)
+        x = F.relu(x)
+        x = F.dropout(x, p=self.dropout, training=self.training)
+        return (1.0 - self.beta) * self.lns[i](h * x) + self.beta * x
+
+
     def forward(self, x: torch.Tensor, *graph_args: torch.Tensor) -> torch.Tensor:
         x = F.dropout(x, p=self.in_dropout, training=self.training)
-
-        local_nvtx = "Sparse-Attn" if self.local_type == "gat" else "SpMM"
         x_local: torch.Tensor | None = None
 
         for i in range(len(self.h_lins)):
-            h = F.relu(self.h_lins[i](x))
-            with nvtx_range(local_nvtx):
-                if self.local_type == "gat" or self.opt_level == 0:
-                    assert self.local_convs is not None
-                    msg = self.local_convs[i](x, graph_args[0])
-                else:
-                    assert self.local_lins is not None
-                    crow, col, val, t_crow, t_col, t_val = graph_args
-                    msg = spmm_tensors(
-                        crow, col, val, t_crow, t_col, t_val, self.local_lins[i](x)
-                    )
-
-            x = msg + self.lins[i](x)
-            if self.post_bns is not None:
-                x = self.post_bns[i](x)
-            x = F.relu(x)
-            x = F.dropout(x, p=self.dropout, training=self.training)
-            x = (1.0 - self.beta) * self.lns[i](h * x) + self.beta * x
+            x = self.forward_local_layer(i, x, *graph_args)
             x_local = x if x_local is None else x_local + x
+
 
         assert x_local is not None
         x_global = self.ln(x_local)
@@ -187,3 +193,26 @@ class Polynormer(nn.Module):
                 x_global = attn(x_global)
 
         return self.out_proj(x_global)
+    
+    def microbench_spec(
+        self,
+        graph_args: tuple[torch.Tensor, ...],
+        num_nodes: int,
+        device: torch.device,
+        model_dtype: torch.dtype,
+    ) -> dict:
+        if self.local_type != "gcn" or self.opt_level == 0:
+            raise NotImplementedError("microbench requires polynormer_gcn at opt_level >= 1")
+        assert self.local_lins is not None
+        i = 1 if len(self.h_lins) > 1 else 0
+        crow, col, val, t_crow, t_col, t_val = graph_args
+        h_lin, local_lin, lin = self.h_lins[i], self.local_lins[i], self.lins[i]
+        return {
+            "layer_name": "PolynormerLocalGCNLayer",
+            "num_layers": len(self.h_lins),
+            "hidden_dim": h_lin.in_features,
+            "spmm_width": local_lin.out_features,
+            "layer_fn": lambda x: self.forward_local_layer(i, x, *graph_args),
+            "spmm_fn": lambda v: spmm_tensors(crow, col, val, t_crow, t_col, t_val, v),
+            "proj_fn": lambda x: (h_lin(x), local_lin(x), lin(x)),
+        }

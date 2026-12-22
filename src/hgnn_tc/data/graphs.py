@@ -327,6 +327,19 @@ def _verify_bundle(b: GraphBundle) -> None:
     assert b.exp_edge_index is not None and b.exp_edge_index_sorted is not None
     assert b.exp_edge_index.shape == b.exp_edge_index_sorted.shape
     assert torch.all(b.exp_edge_index_sorted[1, :-1] <= b.exp_edge_index_sorted[1, 1:])
+    
+    N = b.num_nodes
+    crow = b.A_csr.crow_indices().to(torch.int64)
+    col = b.A_csr.col_indices().to(torch.int64)
+    val = b.A_csr.values()
+    
+    row = torch.repeat_interleave(torch.arange(N, dtype=torch.int64), crow[1:] - crow[:-1])
+    
+    k_fwd = row * N + col
+    k_rev = col * N + row
+    perm = torch.argsort(k_rev)
+    assert torch.equal(k_fwd, k_rev[perm]), f"[{b.name}] Adjacency structure is NOT symmetric"
+    assert torch.allclose(val, val[perm], atol=1e-6), f"[{b.name}] Normalized weights are NOT symmetric"
 
     E = b.edge_index.shape[1]
     print(

@@ -19,7 +19,7 @@ DENSE_TC_RE = re.compile(
     re.I,
 )
 ELEM_NORM_OPT_RE = re.compile(
-    r"(elementwise|layer_norm|batch_norm|softmax|reduce_kernel|triton_poi_|triton_red_|triton_per_|adam|multi_tensor|catarray|copy|fill|dropout|rng|philox|nll_loss|cross_entropy|radix_sort|scan)",
+    r"(elementwise|layer_norm|batch_norm|softmax|reduce_kernel|triton_poi_|triton_red_|triton_per_|adam|multi_tensor|catarray|copy|fill|dropout|rng|philox|nll_loss|cross_entropy|radix_sort|scan|GammaBetaBackward|VectorizedLayerNorm|indexing_backward|RadixSort)",
     re.I,
 )
 

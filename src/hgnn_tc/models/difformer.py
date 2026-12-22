@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import torch
+from torch.cuda import graph
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import MessagePassing
@@ -104,25 +105,51 @@ class DIFFormerS(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(hidden_dim) for _ in range(num_layers)])
         self.out_proj = nn.Linear(hidden_dim, out_dim)
 
-    def forward(self, x: torch.Tensor, *graph_args: torch.Tensor) -> torch.Tensor:
+    def _make_local_fn(self, graph_args: tuple[torch.Tensor,...]):
         if self.opt_level == 0:
             local_prop = self.local_prop
             assert local_prop is not None
             edge_index = graph_args[0]
-            local_fn = lambda v: local_prop(v, edge_index)
-        else: 
-            crow, col, val, t_crow, t_col, t_val = graph_args
-            local_fn = lambda v: spmm_tensors(crow, col, val, t_crow, t_col, t_val, v)
+            return lambda v: local_prop(v, edge_index)
+        crow, col, val, t_crow, t_col, t_val = graph_args
+        return lambda v: spmm_tensors(crow, col, val, t_crow, t_col, t_val, v)
 
+    def forward_layer(self, layer_idx: int, h: torch.Tensor, *graph_args: torch.Tensor) -> torch.Tensor:
+        local_fn = self._make_local_fn(graph_args)
+        h_prev = h
+        h = self.convs[layer_idx](h, local_fn)
+        h = self.alpha * h + (1.0 - self.alpha) * h_prev
+        h = self.norms[layer_idx](h)
+        return F.dropout(h, p=self.dropout, training=self.training)
+
+    def forward(self, x: torch.Tensor, *graph_args: torch.Tensor) -> torch.Tensor:
         h = F.relu(self.in_norm(self.in_proj(x)))
         h = F.dropout(h, p=self.dropout, training=self.training)
 
-        for conv, norm in zip(self.convs, self.norms):
-            h_prev = h
-            h = conv(h, local_fn)
-            h = self.alpha * h + (1.0 - self.alpha) * h_prev
-            h = norm(h)
-            h = F.dropout(h, p=self.dropout, training=self.training)
-        
+        for i in range(len(self.convs)):
+            h = self.forward_layer(i, h, *graph_args)
+
         return self.out_proj(h)
 
+    def microbench_spec(
+        self,
+        graph_args: tuple[torch.Tensor, ...],
+        num_nodes: int,
+        device: torch.device,
+        model_dtype: torch.dtype,
+    ) -> dict:
+        if self.opt_level == 0: 
+            raise NotImplementedError("microbench requires opt_level at least 1 (CSR SPMM)")
+
+        conv = self.convs[0]
+        assert isinstance(conv, DIFFormerConv)
+        local_fn = self._make_local_fn(graph_args)
+        return {
+            "layer_name": "DIFFormerLayer",
+            "num_layers": len(self.convs),
+            "hidden_dim": conv.dim,
+            "spmm_width": conv.num_heads * conv.dim,
+            "layer_fn": lambda h: self.forward_layer(0, h, *graph_args),
+            "spmm_fn": local_fn,
+            "proj_fn": lambda h: (conv.wq(h), conv.wk(h), conv.wv(h)),
+        }

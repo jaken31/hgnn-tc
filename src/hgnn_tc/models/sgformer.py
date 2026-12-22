@@ -89,6 +89,27 @@ class SGFormer(nn.Module):
         self.global_norm = nn.LayerNorm(hidden_dim)
 
         self.out_proj = nn.Linear(hidden_dim, out_dim)
+    def forward_gcn_layer(
+        self,
+        i: int,
+        h_local: torch.Tensor,
+        last_x: torch.Tensor,
+        *graph_args: torch.Tensor,
+    ) -> torch.Tensor:
+        with nvtx_range("SpMM"):
+            if self.opt_level == 0:
+                assert self.gcn_layers is not None
+                out = self.gcn_layers[i](h_local, graph_args[0])
+            else:
+                assert self.gcn_lins is not None
+                crow, col, val, t_crow, t_col, t_val = graph_args
+                out = spmm_tensors(
+                    crow, col, val, t_crow, t_col, t_val, self.gcn_lins[i](h_local)
+                )
+        out = self.gcn_bns[i](out)
+        out = F.relu(out)
+        out = F.dropout(out, p=self.dropout, training=self.training)
+        return out + last_x
 
     def forward(self, x: torch.Tensor, *graph_args: torch.Tensor) -> torch.Tensor:
         h_local = self.gcn_in_proj(x)
@@ -97,19 +118,8 @@ class SGFormer(nn.Module):
         h_local = F.dropout(h_local, p=self.dropout, training=self.training)
         last_x = h_local 
 
-        for i, bn in enumerate(self.gcn_bns):
-            with nvtx_range("SpMM"):
-                if self.opt_level == 0:
-                    assert self.gcn_layers is not None
-                    h_local = self.gcn_layers[i](h_local, graph_args[0])
-                else:
-                    assert self.gcn_lins is not None
-                    crow, col, val, t_crow, t_col, t_val = graph_args
-                    h_local = spmm_tensors(crow, col, val, t_crow, t_col, t_val, self.gcn_lins[i](h_local))
-            h_local = bn(h_local)
-            h_local = F.relu(h_local)
-            h_local = F.dropout(h_local, p=self.dropout, training=self.training)
-            h_local = h_local + last_x
+        for i in range(len(self.gcn_bns)):
+            h_local = self.forward_gcn_layer(i, h_local, last_x, *graph_args)
 
         with nvtx_range("Global-Branch"):
             h_global = self.global_in_proj(x)
@@ -126,4 +136,25 @@ class SGFormer(nn.Module):
 
         h = self.graph_weight * h_local + (1.0 - self.graph_weight) * h_global
         return self.out_proj(h)
-
+    def microbench_spec(
+        self,
+        graph_args: tuple[torch.Tensor, ...],
+        num_nodes: int,
+        device: torch.device,
+        model_dtype: torch.dtype,
+    ) -> dict:
+        if self.opt_level == 0:
+            raise NotImplementedError("microbench requires opt_level >= 1 (CSR SpMM)")
+        assert self.gcn_lins is not None
+        crow, col, val, t_crow, t_col, t_val = graph_args
+        lin = self.gcn_lins[0]
+        last_x = torch.randn(num_nodes, lin.in_features, device=device, dtype=model_dtype)
+        return {
+            "layer_name": "SGFormerGCNLayer",
+            "num_layers": len(self.gcn_bns),
+            "hidden_dim": lin.in_features,
+            "spmm_width": lin.out_features,
+            "layer_fn": lambda h: self.forward_gcn_layer(0, h, last_x, *graph_args),
+            "spmm_fn": lambda v: spmm_tensors(crow, col, val, t_crow, t_col, t_val, v),
+            "proj_fn": lambda h: lin(h),
+        }
