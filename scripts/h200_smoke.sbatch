@@ -6,7 +6,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:h200:1
 #SBATCH --mem=96G
-#SBATCH --time=00:45:00
+#SBATCH --time=00:15:00
 #SBATCH --output=logs/%x_%j.out
 #SBATCH --error=logs/%x_%j.err
 
@@ -20,10 +20,11 @@ export GRAPH_CACHE_DIR=/scratch/$USER/graph_cache
 export TORCHINDUCTOR_CACHE_DIR=/scratch/$USER/inductor_cache
 export TRITON_CACHE_DIR=/scratch/$USER/triton_cache
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export PATH="$HOME/.local/bin:$PATH"
 
 module purge
 module load explorer
-module load cuda/12.3.0   # <-- check `module avail cuda` on login node for latest 12.x
+module load cuda/12.8.0
 
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 nsys --version

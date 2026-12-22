@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import torch
 from ogb.nodeproppred import PygNodePropPredDataset
 from torch_geometric.datasets import Reddit
@@ -128,23 +129,43 @@ def _load_raw(
         ds = PygNodePropPredDataset(name="ogbn-arxiv", root=str(data_dir))
         data = ds[0]
         num_nodes = data.num_nodes
+        x = data.x.to(torch.float32)
         edge_index = to_undirected(data.edge_index, num_nodes=num_nodes)
         y = data.y.view(-1).to(torch.long)
         train_mask = torch.zeros(num_nodes, dtype=torch.bool)
         train_mask[ds.get_idx_split()["train"]] = True
         num_classes = int(ds.num_classes)
     elif name == "reddit":
-        ds = Reddit(root=str(data_dir/"reddit"))
-        data = ds[0]
-        num_nodes = data.num_nodes
-        edge_index = coalesce(data.edge_index, num_nodes=num_nodes)
-        y = data.y.view(-1).to(torch.long)
-        train_mask = data.train_mask.to(torch.bool)
-        num_classes = int(ds.num_classes)
+        raw_dir = data_dir / "reddit" / "raw"
+        if (raw_dir / "adj_indptr.npy").exists():
+            # Direct loader for Figshare/CSR Reddit mirror (avoids data.dgl.ai 503 outages)
+            indptr = np.load(raw_dir / "adj_indptr.npy")
+            indices = np.load(raw_dir / "adj_indices.npy")
+            x = torch.from_numpy(np.load(raw_dir / "attr_matrix.npy")).to(torch.float32)
+            y = torch.from_numpy(np.load(raw_dir / "labels.npy")).view(-1).to(torch.long)
+            num_nodes = x.shape[0]
+            counts = torch.from_numpy(np.diff(indptr)).to(torch.long)
+            row = torch.repeat_interleave(torch.arange(num_nodes, dtype=torch.long), counts)
+            col = torch.from_numpy(indices.astype(np.int64, copy=False))
+            edge_index = torch.stack([col, row], dim=0)
+            del indptr, indices, counts, row, col
+            train_mask = torch.zeros(num_nodes, dtype=torch.bool)
+            train_mask[: int(0.66 * num_nodes)] = True
+            num_classes = int(y.max().item()) + 1
+        else:
+            ds = Reddit(root=str(data_dir / "reddit"))
+            data = ds[0]
+            num_nodes = data.num_nodes
+            x = data.x.to(torch.float32)
+            edge_index = coalesce(data.edge_index, num_nodes=num_nodes)
+            y = data.y.view(-1).to(torch.long)
+            train_mask = data.train_mask.to(torch.bool)
+            num_classes = int(ds.num_classes)
     elif name == "ogbn-products":
         ds = PygNodePropPredDataset(name="ogbn-products", root=str(data_dir))
         data = ds[0]
         num_nodes = data.num_nodes
+        x = data.x.to(torch.float32)
         edge_index = data.edge_index
         y = data.y.view(-1).to(torch.long)
         train_mask = torch.zeros(num_nodes, dtype=torch.bool)
@@ -154,8 +175,7 @@ def _load_raw(
         raise ValueError(f"Graph {name} isn't supported, expected one of {ANCHOR_GRAPHS}.")
 
     edge_index, _ = remove_self_loops(edge_index)
-    x = data.x.to(torch.float32).contiguous()
-    return x, y.contiguous(), train_mask.contiguous(), edge_index.contiguous(), num_classes
+    return x.contiguous(), y.contiguous(), train_mask.contiguous(), edge_index.contiguous(), num_classes
 
 
 def _sort_by_dst(edge_index: torch.Tensor, num_nodes: int) -> torch.Tensor:

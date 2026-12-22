@@ -22,10 +22,11 @@ export GRAPH_CACHE_DIR=/scratch/$USER/graph_cache
 export TORCHINDUCTOR_CACHE_DIR=/scratch/$USER/inductor_cache_${SLURM_ARRAY_TASK_ID}
 export TRITON_CACHE_DIR=/scratch/$USER/triton_cache_${SLURM_ARRAY_TASK_ID}
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export PATH="$HOME/.local/bin:$PATH"
 
 module purge
 module load explorer
-module load cuda/12.3.0   # <-- match latest 12.x from `module avail cuda`
+module load cuda/12.8.0
 
 GRAPHS=(ogbn-arxiv reddit ogbn-products)
 GRAPH=${GRAPHS[$SLURM_ARRAY_TASK_ID]}
