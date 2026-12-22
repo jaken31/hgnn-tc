@@ -53,6 +53,7 @@ for MODEL in "${MODELS[@]}"; do
     nsys profile \
       --sample=none --cpuctxsw=none \
       --trace=cuda,nvtx \
+      --cuda-graph-trace=node \
       --capture-range=cudaProfilerApi --capture-range-end=stop \
       --force-overwrite=true \
       -o "results/nsys/${TAG}" \

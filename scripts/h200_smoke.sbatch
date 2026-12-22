@@ -39,6 +39,7 @@ TORCH_LOGS="graph_breaks" uv run python -m hgnn_tc.ops.csr_spmm
 nsys profile \
   --sample=none --cpuctxsw=none \
   --trace=cuda,nvtx \
+  --cuda-graph-trace=node \
   --capture-range=cudaProfilerApi --capture-range-end=stop \
   --force-overwrite=true \
   -o results/nsys/smoke_arxiv_difformer_r2 \
