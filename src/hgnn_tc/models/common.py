@@ -18,43 +18,6 @@ def nvtx_range(name:str, enabled: bool = True):
         if active: torch.cuda.nvtx.range_pop()
 
 
-class GlobalLinearAttention(nn.Module):
-    """Shared L2 norm linear global attention (DIFFormer-s / SGFormer / Polynormer)."""
-
-    def __init__(self, dim: int, num_heads: int = 4) -> None:    
-        super().__init__()
-        assert dim % num_heads == 0
-        self.dim = dim
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-
-        self.wq = nn.Linear(dim, dim)
-        self.wk = nn.Linear(dim, dim)
-        self.wv = nn.Linear(dim, dim)
-        self.wo = nn.Linear(dim, dim)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        N, D = x.shape
-        H, d = self.num_heads, self.head_dim
-        inv_n = 1.0 / float(N)
-
-        v = self.wv(x).view(N, H, d)
-        q = F.normalize(self.wq(x).view(N, H, d), p=2, dim=-1).to(v.dtype)
-        k = F.normalize(self.wk(x).view(N, H, d), p=2, dim=-1).to(v.dtype)
-        
-
-        q_h = q.transpose(0, 1)
-        k_t = k.permute(1, 2, 0)
-        v_h = v.transpose(0, 1)
-
-        kv = torch.bmm(k_t, v_h) * inv_n
-        num = torch.bmm(q_h, kv) + v_h * inv_n
-
-        k_sum = k_t.sum(dim=-1, keepdim=True, dtype=v.dtype) * inv_n
-        den = (torch.bmm(q_h, k_sum) + 1.0).clamp(min=1e-6)
-
-        out = (num / den).transpose(0, 1).reshape(N, D)
-        return self.wo(out)
 
 class SparseGraphAttention(nn.Module):
     """Unmodified PyTorch 3S sparse multi head attention """

@@ -5,11 +5,69 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import GATConv, GCNConv
 
-from hgnn_tc.models.common import GlobalLinearAttention, nvtx_range
+from hgnn_tc.models.common import nvtx_range
 from hgnn_tc.ops.csr_spmm import spmm_tensors
 
+
+class PolynormerAttention(nn.Module):
+    """Official PyG Polynormer global linear attention with sigmoid features and polynomial gating."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int = 1,
+        beta: float = 0.9,
+        qk_shared: bool = True,
+        dropout: float = 0.5,
+    ) -> None:
+        super().__init__()
+        assert dim % num_heads == 0
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.beta = beta
+        self.qk_shared = qk_shared
+        self.dropout = dropout
+
+        self.h_lin = nn.Linear(dim, dim)
+        self.wq = None if qk_shared else nn.Linear(dim, dim, bias=False)
+        self.wk = nn.Linear(dim, dim, bias=False)
+        self.wv = nn.Linear(dim, dim, bias=False)
+        self.ln = nn.LayerNorm(dim)
+        self.lin_out = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        N, D = x.shape
+        H, d = self.num_heads, self.head_dim
+        inv_n = 1.0 / float(N)
+
+        h = self.h_lin(x)
+        k = torch.sigmoid(self.wk(x)).view(N, H, d)
+        if self.qk_shared:
+            q = k
+        else:
+            assert self.wq is not None
+            q = torch.sigmoid(self.wq(x)).view(N, H, d)
+        v = self.wv(x).view(N, H, d)
+
+        q_h = q.transpose(0, 1)    # [H, N, d]
+        k_t = k.permute(1, 2, 0)   # [H, d, N]
+        v_h = v.transpose(0, 1)    # [H, N, d]
+
+        kv = torch.bmm(k_t, v_h) * inv_n
+        num = torch.bmm(q_h, kv)
+
+        k_sum = k_t.sum(dim=-1, keepdim=True, dtype=torch.float32).to(v.dtype) * inv_n
+        den = torch.bmm(q_h, k_sum) + 1e-6
+
+        out = (num / den).transpose(0, 1).reshape(N, D)
+        out = self.ln(out) * (h + self.beta)
+        out = F.relu(self.lin_out(out))
+        return F.dropout(out, p=self.dropout, training=self.training)
+
+
 class Polynormer(nn.Module):
-    """Polynormer: 4 gated local layer (GCN or GAT) -> 2 global polynomial layers."""
+    """Official PyG Polynormer: 7 local polynomial layers (GCN or GAT) -> 2 global polynomial layers."""
 
     def __init__(
         self,
@@ -18,87 +76,114 @@ class Polynormer(nn.Module):
         opt_level: int,
         local_type: str = "gcn",
         hidden_dim: int = 256,
-        num_local_layers: int = 4,
+        num_local_layers: int = 7,
         num_global_layers: int = 2,
-        num_heads: int = 4,
+        num_heads: int = 1,
+        beta: float = 0.9,
+        in_dropout: float = 0.15,
+        dropout: float = 0.5,
+        global_dropout: float = 0.5,
+        post_bn: bool = True,
+        qk_shared: bool = True,
     ) -> None:
         super().__init__()
         assert local_type in ("gcn", "gat")
         assert hidden_dim % num_heads == 0
         self.opt_level = opt_level
         self.local_type = local_type
+        self.beta = beta
+        self.in_dropout = in_dropout
+        self.dropout = dropout
+        self.post_bn = post_bn
 
-        self.in_proj = nn.Linear(in_dim, hidden_dim)
-        self.in_norm = nn.LayerNorm(hidden_dim)
+        head_dim = hidden_dim // num_heads
+        self.h_lins = nn.ModuleList()
+        self.lins = nn.ModuleList()
+        self.lns = nn.ModuleList()
+        self.post_bns = nn.ModuleList() if post_bn else None
 
-        # 4 local layers: either GCN or GAT + learned beta gating
         self.local_convs: nn.ModuleList | None = None
         self.local_lins: nn.ModuleList | None = None
-        if local_type == "gat":
-            head_dim = hidden_dim // num_heads
-            self.local_convs = nn.ModuleList(
-                [
+        if local_type == "gat" or opt_level == 0:
+            self.local_convs = nn.ModuleList()
+        else:
+            self.local_lins = nn.ModuleList()
+
+        for i in range(num_local_layers):
+            d_in = in_dim if i == 0 else hidden_dim
+            self.h_lins.append(nn.Linear(d_in, hidden_dim))
+            self.lins.append(nn.Linear(d_in, hidden_dim))
+            self.lns.append(nn.LayerNorm(hidden_dim))
+            if self.post_bns is not None:
+                self.post_bns.append(nn.BatchNorm1d(hidden_dim))
+
+            if local_type == "gat":
+                assert self.local_convs is not None
+                self.local_convs.append(
                     GATConv(
-                        hidden_dim,
+                        d_in,
                         head_dim,
                         heads=num_heads,
                         concat=True,
                         add_self_loops=(opt_level == 0),
+                        bias=False,
                     )
-                    for _ in range(num_local_layers)
-                ]
-            )
-        elif opt_level == 0:
-            self.local_convs = nn.ModuleList(
-                [
-                    GCNConv(
-                        hidden_dim,
-                        hidden_dim,
-                        cached=False,
-                        add_self_loops=True
-                    )
-                    for _ in range(num_local_layers)
-                ]
-            )
-        else: 
-            self.local_lins = nn.ModuleList(
-                [nn.Linear(hidden_dim, hidden_dim) for _ in range(num_local_layers)]
-            )
+                )
+            elif opt_level == 0:
+                assert self.local_convs is not None
+                self.local_convs.append(
+                    GCNConv(d_in, hidden_dim, cached=False, normalize=True)
+                )
+            else:
+                assert self.local_lins is not None
+                self.local_lins.append(nn.Linear(d_in, hidden_dim, bias=False))
 
-        self.local_betas = nn.ModuleList([nn.Linear(hidden_dim, hidden_dim) for _ in range(num_local_layers)])
-        self.local_norms = nn.ModuleList([nn.LayerNorm(hidden_dim) for _ in range(num_local_layers)])
-
+        self.ln = nn.LayerNorm(hidden_dim)
         self.global_attns = nn.ModuleList(
-            [GlobalLinearAttention(hidden_dim, num_heads) for _ in range(num_global_layers)]
+            [
+                PolynormerAttention(
+                    hidden_dim,
+                    num_heads=num_heads,
+                    beta=beta,
+                    qk_shared=qk_shared,
+                    dropout=global_dropout,
+                )
+                for _ in range(num_global_layers)
+            ]
         )
-        self.global_gates = nn.ModuleList([nn.Linear(hidden_dim, hidden_dim) for _ in range(num_global_layers)])
-        self.global_norms = nn.ModuleList([nn.LayerNorm(hidden_dim) for _ in range(num_global_layers)])
-
         self.out_proj = nn.Linear(hidden_dim, out_dim)
 
     def forward(self, x: torch.Tensor, *graph_args: torch.Tensor) -> torch.Tensor:
-        h = F.relu(self.in_norm(self.in_proj(x)))
+        x = F.dropout(x, p=self.in_dropout, training=self.training)
 
         local_nvtx = "Sparse-Attn" if self.local_type == "gat" else "SpMM"
-        for i, (beta_lin, norm) in enumerate(zip(self.local_betas, self.local_norms)):
+        x_local: torch.Tensor | None = None
+
+        for i in range(len(self.h_lins)):
+            h = F.relu(self.h_lins[i](x))
             with nvtx_range(local_nvtx):
                 if self.local_type == "gat" or self.opt_level == 0:
                     assert self.local_convs is not None
-                    h_msg = self.local_convs[i](h, graph_args[0])
+                    msg = self.local_convs[i](x, graph_args[0])
                 else:
                     assert self.local_lins is not None
                     crow, col, val, t_crow, t_col, t_val = graph_args
-                    h_msg = spmm_tensors(
-                        crow, col, val, t_crow, t_col, t_val, self.local_lins[i](h)
+                    msg = spmm_tensors(
+                        crow, col, val, t_crow, t_col, t_val, self.local_lins[i](x)
                     )
 
-            beta = torch.sigmoid(beta_lin(h))
-            h = F.relu(norm(beta * h + (1.0 - beta) * h_msg))
+            x = msg + self.lins[i](x)
+            if self.post_bns is not None:
+                x = self.post_bns[i](x)
+            x = F.relu(x)
+            x = F.dropout(x, p=self.dropout, training=self.training)
+            x = (1.0 - self.beta) * self.lns[i](h * x) + self.beta * x
+            x_local = x if x_local is None else x_local + x
 
-        for g_attn, g_gate, norm in zip(self.global_attns, self.global_gates, self.global_norms):
+        assert x_local is not None
+        x_global = self.ln(x_local)
+        for attn in self.global_attns:
             with nvtx_range("Global-Branch"):
-                h_attn = g_attn(h)
-                gate = torch.sigmoid(g_gate(h))
-                h = norm(h + gate * h_attn)
-        
-        return self.out_proj(h)
+                x_global = attn(x_global)
+
+        return self.out_proj(x_global)

@@ -24,20 +24,25 @@ def build_model(
     out_dim: int,
     opt_level: int,
     hidden_dim: int = 256,
-    num_heads: int = 4,
+    num_heads: int | None = None,
     num_virtual: int = 4,
 ) -> nn.Module:
     if name == "difformer_s":
-        return DIFFormerS(in_dim, out_dim, opt_level, hidden_dim=hidden_dim, num_layers=4, num_heads=num_heads)
+        heads = 1 if num_heads is None else num_heads
+        return DIFFormerS(in_dim, out_dim, opt_level, hidden_dim=hidden_dim, num_layers=4, num_heads=heads)
     if name == "sgformer":
-        return SGFormer(in_dim, out_dim, opt_level, hidden_dim=hidden_dim, num_local_layers=3, num_heads=num_heads)
+        heads = 1 if num_heads is None else num_heads
+        return SGFormer(in_dim, out_dim, opt_level, hidden_dim=hidden_dim, num_local_layers=3, num_heads=heads)
     if name == "polynormer_gcn":
-        return Polynormer(in_dim, out_dim, opt_level, local_type="gcn", hidden_dim=hidden_dim, num_heads=num_heads)
+        heads = 1 if num_heads is None else num_heads
+        return Polynormer(in_dim, out_dim, opt_level, local_type="gcn", hidden_dim=hidden_dim, num_heads=heads)
     if name == "polynormer_gat":
-        return Polynormer(in_dim, out_dim, opt_level, local_type="gat", hidden_dim=hidden_dim, num_heads=num_heads)
+        heads = 1 if num_heads is None else num_heads
+        return Polynormer(in_dim, out_dim, opt_level, local_type="gat", hidden_dim=hidden_dim, num_heads=heads)
     if name == "exphormer":
+        heads = 4 if num_heads is None else num_heads
         return Exphormer(
-            in_dim, out_dim, opt_level, hidden_dim=hidden_dim, num_layers=4, num_heads=num_heads, num_virtual=num_virtual
+            in_dim, out_dim, opt_level, hidden_dim=hidden_dim, num_layers=4, num_heads=heads, num_virtual=num_virtual
         )
     raise ValueError(f"Unknown model '{name}'. Expected one of {MODEL_NAMES}.")
 
