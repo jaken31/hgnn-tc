@@ -31,7 +31,7 @@ uv run python -m hgnn_tc.data.graphs --build-all
 
 # Run a single unperturbed benchmark pass
 CUDA_MODULE_LOADING=EAGER uv run python -m hgnn_tc.bench.run_profile \
-  --graph ogbn-arxiv --model difformer_s --rung 1 --mode bench
+  --graph ogbn-arxiv --model difformer_s --opt-level 1 --mode bench
 
 # Submit Explorer H200 smoke test & Phase-1 sweep
 sbatch scripts/h200_smoke.sbatch
