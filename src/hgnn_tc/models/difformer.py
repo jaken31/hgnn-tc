@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import torch
-from torch.cuda import graph
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import MessagePassing
@@ -59,11 +58,11 @@ class DIFFormerConv(nn.Module):
 
             # Numerator: (1/N) Q(K^T V) + (1/N) sum_j V_j
             kv = torch.bmm(k_t, v_h) * inv_n
-            v_mean = v_h.sum(dim=1, keepdim=True, dtype=torch.float32).to(v.dtype) * inv_n
+            v_mean = (v_h.sum(dim=1, keepdim=True, dtype=torch.float32) * inv_n).to(v.dtype)
             num = torch.bmm(q_h, kv) + v_mean
 
             # Denominator: (1/N) Q(K^T 1) + 1
-            k_mean = k_t.sum(dim=-1, keepdim=True, dtype=torch.float32).to(v.dtype) * inv_n
+            k_mean = (k_t.sum(dim=-1, keepdim=True, dtype=torch.float32) * inv_n).to(v.dtype)
             den = (torch.bmm(q_h, k_mean) + 1.0).clamp(min=1e-6)
             attn_out = (num / den).transpose(0, 1)
 

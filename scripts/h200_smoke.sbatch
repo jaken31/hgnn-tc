@@ -62,15 +62,17 @@ nsys export --type=sqlite --force-overwrite=true \
 uv run python -m hgnn_tc.analysis.parse_nsys \
   --sqlite results/nsys/smoke_arxiv_difformer_r2.sqlite --audit
 
-# 4) Verify single-layer microbench (fusion_ceiling) across all 3 CSR models
+# 4) Verify single-layer microbench (fusion_ceiling) across all 3 CSR models (amp_bf16 + pure bf16)
 rm -f results/bench/smoke_microbench.jsonl
 for MODEL in difformer_s sgformer polynormer_gcn; do
   for LVL in 1 2; do
-    echo "=== MICROBENCH: ogbn-arxiv / $MODEL / opt-level $LVL ==="
-    uv run python -m hgnn_tc.bench.run_profile \
-      --graph ogbn-arxiv --model "$MODEL" --opt-level "$LVL" \
-      --mode microbench --precision amp_bf16 \
-      --warmup 20 --steps 50 --out results/bench/smoke_microbench.jsonl
+    for PREC in amp_bf16 bf16; do
+      echo "=== MICROBENCH: ogbn-arxiv / $MODEL / opt-level $LVL / $PREC ==="
+      uv run python -m hgnn_tc.bench.run_profile \
+        --graph ogbn-arxiv --model "$MODEL" --opt-level "$LVL" \
+        --mode microbench --precision "$PREC" \
+        --warmup 20 --steps 50 --out results/bench/smoke_microbench.jsonl
+    done
   done
 done
 

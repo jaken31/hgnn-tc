@@ -57,7 +57,7 @@ class PolynormerAttention(nn.Module):
         kv = torch.bmm(k_t, v_h) * inv_n
         num = torch.bmm(q_h, kv)
 
-        k_sum = k_t.sum(dim=-1, keepdim=True, dtype=torch.float32).to(v.dtype) * inv_n
+        k_sum = (k_t.sum(dim=-1, keepdim=True, dtype=torch.float32) * inv_n).to(v.dtype)
         den = torch.bmm(q_h, k_sum) + 1e-6
 
         out = (num / den).transpose(0, 1).reshape(N, D)

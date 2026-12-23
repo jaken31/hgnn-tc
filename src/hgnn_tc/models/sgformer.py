@@ -43,7 +43,7 @@ class SGFormerAttention(nn.Module):
         kv = torch.bmm(k_t, v_h) * inv_n
         num = torch.bmm(q_h, kv) + v_h
 
-        k_mean = k_t.sum(dim=-1, keepdim=True, dtype=torch.float32).to(v.dtype) * inv_n
+        k_mean = (k_t.sum(dim=-1, keepdim=True, dtype=torch.float32) * inv_n).to(v.dtype)
         den = (torch.bmm(q_h, k_mean) + 1.0).clamp(min=1e-6)
 
         return (num / den).transpose(0, 1).mean(dim=1)
