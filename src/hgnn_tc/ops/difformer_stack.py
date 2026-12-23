@@ -1,5 +1,6 @@
 import torch
 
+@torch.no_grad()
 def build_summary(h, conv, block=65536):
     N, D = h.shape
 
@@ -13,11 +14,44 @@ def build_summary(h, conv, block=65536):
         rows = h[start:start + block]
         q = conv.wq(rows).float()
         k = conv.wk(rows).float()
-        v = conv.wk(rows).float()
+        v = conv.wv(rows).float()
 
         q_sq += (q*q).sum()
         k_sq += (k*k).sum()
         k_sum += k.sum(dim=0)
         v_sum += v.sum(dim=0)
-        kv += a.T @ b
+        kv += k.T @ v
+    q_len = q_sq.sqrt().clamp(min=1e-6)
+    k_len = k_sq.sqrt().clamp(min=1e-6)
     return q_len, kv / (N * k_len), k_sum / (N * k_len), v_sum / N
+
+@torch.no_grad()
+def global_attention(h, conv, block=65536):
+    q_len, kv, k_mean, v_mean = build_summary(h, conv, block)
+    out = torch.empty_like(h)
+
+    for start in range(0, h.shape[0], block):
+        rows = h[start:start + block]
+        q = conv.wq(rows).float() / q_len
+        top = (q @ kv) + v_mean
+        bottom = q @ k_mean + 1
+        bottom = bottom.clamp(min=1e-6)
+        out[start:start + block] = top / bottom.unsqueeze(1)
+    return out
+
+def _self_test():
+    from hgnn_tc.models.difformer import DIFFormerConv
+
+    torch.manual_seed(0)
+    h = torch.randn(1000, 256)
+    conv = DIFFormerConv(256, graph_weight=0.0)   # 0 = attention only, no neighbours
+    with torch.no_grad():
+        expected = conv(h, lambda v: torch.zeros_like(v))
+    got = global_attention(h, conv, block=64)
+
+    assert torch.allclose(got, expected, atol=1e-5), "answers differ"
+    print("[difformer_stack] blocked attention matches: OK")
+
+
+if __name__ == "__main__":
+    _self_test()
