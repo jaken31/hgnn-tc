@@ -11,7 +11,7 @@ import pandas as pd
 
 # Check SPARSE first so cusparse* never gets swallowed by a generic gemm regex
 SPARSE_0TC_RE = re.compile(
-    r"(cusparse|csrmm|spmm|sddmm|scatter|gather|segment_csr|index_add|index_select|index_put|csr_spmm|index_elementwise)",
+    r"(cusparse|csrmm|spmm|sddmm|scatter|gather|segment_csr|index_add|index_select|index_put|csr_spmm|index_elementwise|indexFuncLargeIndex|indexFuncSmallIndex)",
     re.I,
 )
 DENSE_TC_RE = re.compile(
@@ -19,7 +19,7 @@ DENSE_TC_RE = re.compile(
     re.I,
 )
 ELEM_NORM_OPT_RE = re.compile(
-    r"(elementwise|layer_norm|batch_norm|softmax|reduce_kernel|triton_poi_|triton_red_|triton_per_|adam|multi_tensor|catarray|copy|fill|dropout|rng|philox|nll_loss|cross_entropy|radix_sort|scan|GammaBetaBackward|VectorizedLayerNorm|indexing_backward|RadixSort)",
+    r"(elementwise|layer_norm|batch_norm|softmax|reduce_kernel|DeviceReduce|triton_poi_|triton_red_|triton_per_|adam|multi_tensor|catarray|copy|fill|dropout|rng|philox|nll_loss|cross_entropy|radix_sort|scan|GammaBetaBackward|VectorizedLayerNorm|indexing_backward|RadixSort)",
     re.I,
 )
 
