@@ -49,8 +49,8 @@ class DIFFormerConv(nn.Module):
         k = self.wk(h).view(N, H, D)
 
         with nvtx_range("Global-Branch"):
-            q = (q / torch.linalg.vector_norm(q.float()).clamp(min=1e-6)).to(v.dtype)
-            k = (k / torch.linalg.vector_norm(k.float()).clamp(min=1e-6)).to(v.dtype)
+            q = q / torch.linalg.vector_norm(q, dtype=torch.float32).clamp(min=1e-6).to(v.dtype)
+            k = k / torch.linalg.vector_norm(k, dtype=torch.float32).clamp(min=1e-6).to(v.dtype)
 
             q_h = q.transpose(0, 1)
             k_t = k.permute(1, 2, 0)

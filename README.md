@@ -1,49 +1,62 @@
 # hgnn-tc
 
-End-to-end Hopper (H200) characterization and Tensor Core optimization of **Hybrid GNNs / Graph Transformers**.
+End-to-end Hopper/Blackwell GPU characterization and Tensor Core optimization of **Hybrid GNNs / Graph Transformers**.
+
+See [docs/RESEARCH_PLAN.md](docs/RESEARCH_PLAN.md) for the full research thesis, literature positioning, H200 experimental ledger, and Phase-2 fused kernel roadmap.
 
 ## Phase 1: H200 Baseline Characterization
 
-Measure where full-step training time (Forward + Backward + AdamW) and 140 GB HBM3e VRAM go across modern Hybrid GNNs before writing custom Hopper kernels.
+Measure where full-step training time (Forward + Backward + AdamW) and 140 GB HBM3e VRAM go across modern Hybrid GNNs—and quantify the single-layer fusion ceiling—before writing custom Hopper kernels.
 
-### Benchmark Matrix (`D = 256`, 4 layers, 20 warmup + 50 timed steps)
-- **Graphs:** `ogbn-arxiv` (169K nodes, sparse/L2-adjacent), `Reddit` (233K nodes, dense/hub-skewed), `ogbn-products` (2.45M nodes, pure HBM3e streaming & VRAM gate)
-- **Models:** `DIFFormer-s` (`use_graph=True`), `Polynormer` (`GCN` and `GAT` local), `SGFormer` (3L GCN ‖ 1L global), `Exphormer` (local + Hamiltonian expander + 4 virtual nodes)
-- **Rungs:**
-  - `0`: Official Eager FP32 (PyG COO `edge_index`)
-  - `1`: Pre-built CSR (`A_csr` / `A_T_csr`) or pre-sorted edges + BF16
-  - `2`: `torch.compile(mode="max-autotune")` + BF16
+### Benchmark Matrix (`D = 256`, 20 warmup + 50 timed steps)
+- **Graphs (verified symmetric `int32` CSR):**
+  - `ogbn-arxiv` (169K nodes, avg deg 13.7 — sparse / L2-adjacent)
+  - `reddit` (233K nodes, avg deg 492.0 — dense / hub-skewed)
+  - `ogbn-products` (2.45M nodes, avg deg 50.5 — pure HBM3e streaming & VRAM gate)
+- **Models (official reference math):**
+  - `difformer_s` (4L, 1H, shared-`V` SpMM ‖ global linear attention, `LayerNorm`)
+  - `sgformer` (3L GCN with `BatchNorm1d` ‖ 1L global linear attention with `LayerNorm`)
+  - `polynormer_gcn` (7L local GCN with `BatchNorm1d` + multiplicative `LN(h * x)` → 2L global sigmoid attention)
+  - `polynormer_gat` (7L local GAT → 2L global sigmoid attention)
+  - `exphormer` (4L, 4H sparse attention over local + 5-regular expander + 4 virtual nodes)
+- **Optimization Levels (`--opt-level`) & Precision (`--precision`):**
+  - `0`: Official eager `FP32` (PyG COO `edge_index`)
+  - `1`: Prebuilt `int32` CSR (`A_csr` / `A_T_csr`) or dst-sorted edges + `amp_bf16` or pure `bf16`
+  - `2`: `torch.compile(mode="max-autotune", dynamic=False)` + CUDA Graphs + `amp_bf16` or pure `bf16`
 
-### Metrics Recorded (`torch.cuda.Event` + `nsys` user-space trace)
-1. Median step time (ms) — Forward-only vs. Full Training Step
-2. Peak VRAM (GB) — `torch.cuda.max_memory_allocated()`
-3. `%` Dense Tensor Core GEMMs (`cuBLAS` / `CUTLASS` / `nvjet`)
-4. `%` 0%-TC Sparse Kernels (`cuSPARSE` / `scatter_add` / `scatter_softmax`)
-5. `%` 0%-TC Elementwise / Norm / Gating + Merged Host Gap (`wall_ms - merged_gpu_active_ms`)
+### Key Smoke Results on H200 (`ogbn-arxiv` & `ogbn-products`)
+- **`DIFFormer-s` (`ogbn-arxiv`, Rung 2 compiled):** `14.63 ms/step` (`amp_bf16`) vs. `14.41 ms/step` (pure `bf16`), `4.64%` host gap, `0.00%` unclassified kernels — **75.3% of H200 GPU time is 0%-Tensor-Core** (`30.2%` cuSPARSE SpMM + `45.1%` unfused elementwise/norm/reductions).
+- **Single-layer fusion ceiling (Rung 2 pure `bf16`):** `DIFFormer-s` **`1.70×`** (`41.3%` glue, `73.7%` SpMM+glue) vs. `Polynormer-GCN` `1.27×` vs. `SGFormer` `1.21×` → locks in **`DIFFormer-s`** as the primary Phase-2 fused kernel target.
+- **`ogbn-products` VRAM gate (Rung 1 eager `amp_bf16`, 1 head):** `DIFFormer-s` uses **92.4 GB** (`817 ms/step`) and `Polynormer-GCN` uses **122.5 GB** (`917 ms/step`), while unfused `Polynormer-GAT` and `Exphormer` OOM on 140 GB H200. Even after `torch.compile` min-cut + pure `bf16`, `DIFFormer-s` still uses `~57 GB` (4L/1H) and OOMs on 80 GB / 140 GB GPUs at deeper (`8L`) or multi-head (`4H`) configs.
 
 ## Quickstart
 
 ```bash
 uv sync
 
-# Pre-build & cache graphs (ogbn-arxiv, reddit, ogbn-products)
+# Pre-build, cache, and symmetry-verify all 3 anchor graphs
 uv run python -m hgnn_tc.data.graphs --build-all
 
 # Run a single unperturbed benchmark pass
 CUDA_MODULE_LOADING=EAGER uv run python -m hgnn_tc.bench.run_profile \
-  --graph ogbn-arxiv --model difformer_s --opt-level 1 --mode bench
+  --graph ogbn-arxiv --model difformer_s --opt-level 2 --precision bf16 --mode bench
 
-# Submit Explorer H200 smoke test & Phase-1 sweep
+# Run a single-layer fusion-ceiling microbenchmark
+CUDA_MODULE_LOADING=EAGER uv run python -m hgnn_tc.bench.run_profile \
+  --graph ogbn-arxiv --model difformer_s --opt-level 2 --precision bf16 --mode microbench
+
+# Submit Explorer H200 smoke test & full 3-graph Phase-1 sweep
 sbatch scripts/h200_smoke.sbatch
 sbatch scripts/h200_phase1.sbatch
 ```
 
 ## Layout
 
-- `src/hgnn_tc/data/` — Graph loaders, symmetric `int32` CSR builder, deterministic Exphormer expander cache
-- `src/hgnn_tc/ops/` — `torch.compile`-safe explicit `(A_csr, A_T_csr)` custom op
-- `src/hgnn_tc/models/` — 4 Hybrid GNN models with uniform NVTX ranges (`Forward`, `SpMM`/`Sparse-Attn`, `Global-Branch`, `Backward`, `Optimizer`)
-- `src/hgnn_tc/bench/` — 2-pass runner (`bench` timing/VRAM + `nsys` `cudaProfilerApi` trace)
-- `src/hgnn_tc/analysis/` — `nsys` SQLite parser and kernel classifier
-- `kernels/` — Reserved for Phase 2+ Hopper CUDA/PTX kernels
-- `scripts/` — NURC Explorer Slurm jobs
+- `docs/RESEARCH_PLAN.md` — Unified research thesis, literature positioning, H200 results ledger, and Phase-2 roadmap
+- `src/hgnn_tc/data/` — Graph loaders, symmetric `int32` CSR builder + symmetry check, deterministic Exphormer expander cache
+- `src/hgnn_tc/ops/` — `torch.compile`-safe explicit `(A_csr, A_T_csr)` custom SpMM op with autograd + parity self-test
+- `src/hgnn_tc/models/` — Official-math Hybrid GNN implementations with `microbench_spec()` and uniform NVTX ranges
+- `src/hgnn_tc/bench/` — Runner supporting `bench`, `nsys`, `torchprof`, and `microbench` across `fp32` / `amp_bf16` / pure `bf16`
+- `src/hgnn_tc/analysis/` — `nsys` SQLite parser (with `--cuda-graph-trace=node` support) and kernel classifier
+- `kernels/` — Reserved for Phase-2+ fused Hopper CUDA/PTX kernels
+- `scripts/` — NURC Explorer Slurm jobs (`h200_smoke.sbatch`, `h200_phase1.sbatch`)

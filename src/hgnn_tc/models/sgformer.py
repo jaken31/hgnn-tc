@@ -29,8 +29,8 @@ class SGFormerAttention(nn.Module):
         k = self.wk(x).view(N, H, D)
 
         if self.global_norm:
-            q = (q / torch.linalg.vector_norm(q.float()).clamp(min=1e-6)).to(v.dtype)
-            k = (k / torch.linalg.vector_norm(k.float()).clamp(min=1e-6)).to(v.dtype)
+            q = q / torch.linalg.vector_norm(q, dtype=torch.float32).clamp(min=1e-6).to(v.dtype)
+            k = k / torch.linalg.vector_norm(k, dtype=torch.float32).clamp(min=1e-6).to(v.dtype)
         else:
             q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(v.dtype)
             k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(v.dtype)
