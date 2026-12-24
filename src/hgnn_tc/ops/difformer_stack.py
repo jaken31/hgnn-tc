@@ -64,6 +64,28 @@ def layer_forward(h, conv, norm, graph, alpha=0.5, block=65536):
     mixed = (alpha * blend) + ((1 - alpha) * h)
     return norm(mixed)
 
+@torch.no_grad()
+def norm_forward(mixed, norm):
+    """returning parts we save for going back, makes it easier to do the backward calc"""
+    mixed = mixed.float()
+    average = mixed.mean(dim=1, keepdim=True)
+    centred = mixed - average
+    spread = ((centred * centred).mean(dim=1, keepdim=True) + norm.eps).sqrt()
+    x_hat = centred / spread
+    return x_hat, spread
+
+@torch.no_grad()
+def norm_backward(g, x_hat, spread, norm):
+    """use x_hat and spread (saved) to do layernorm going backward"""
+    g = g.float()
+    a = g * norm.weight
+    shift = a.mean(dim=1, keepdim=True)
+    stretch = (a * x_hat).mean(dim=1, keepdim=True)
+    grad_mixed = ((a - shift) - stretch * x_hat) / spread
+    grad_weight = (g * x_hat).sum(dim=0)
+    grad_bias = g.sum(dim=0)
+    return grad_mixed, grad_weight, grad_bias
+
 def _self_test():
     from hgnn_tc.models.difformer import DIFFormerConv
     from hgnn_tc.ops.csr_spmm import _make_random_sym_csr
@@ -96,6 +118,26 @@ def _self_test():
     got = layer_forward(h, model.convs[0], model.norms[0], graph, block=64)
     assert torch.allclose(got, expected, atol=1e-5), "layer differs"
     print("[difformer_stack] full layer matches: OK")
+
+    # Test 4: our LayerNorm
+    norm = model.norms[0]
+    mixed = torch.randn(1000, 256)      # random numbers, just for this test
+    x_hat, spread = norm_forward(mixed, norm)
+    with torch.no_grad():
+        expected = norm(mixed)
+        got = x_hat * norm.weight + norm.bias
+    assert torch.allclose(got, expected, atol=1e-5), "norm differs"
+    print("[difformer_stack] LayerNorm matches: OK")
+
+    # Test 5: LayerNorm going backward
+    z = mixed.clone().requires_grad_(True)
+    g = torch.randn(1000, 256)          # random numbers, just for this test
+    norm(z).backward(g)                 # PyTorch's own answer
+    grad_mixed, grad_weight, grad_bias = norm_backward(g, x_hat, spread, norm)
+    assert torch.allclose(grad_mixed, z.grad, atol=1e-4), "mixed gradient differs"
+    assert torch.allclose(grad_weight, norm.weight.grad, atol=1e-4), "weight gradient differs"
+    assert torch.allclose(grad_bias, norm.bias.grad, atol=1e-4), "bias gradient differs"
+    print("[difformer_stack] LayerNorm backward matches: OK")
 
 if __name__ == "__main__":
     _self_test()
