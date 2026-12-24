@@ -58,5 +58,6 @@ sbatch scripts/h200_phase1.sbatch
 - `src/hgnn_tc/models/` — Official-math Hybrid GNN implementations with `microbench_spec()` and uniform NVTX ranges
 - `src/hgnn_tc/bench/` — Runner supporting `bench`, `nsys`, `torchprof`, and `microbench` across `fp32` / `amp_bf16` / pure `bf16`
 - `src/hgnn_tc/analysis/` — `nsys` SQLite parser (with `--cuda-graph-trace=node` support) and kernel classifier
+- `src/hgnn_tc/ops/difformer_stack.py` — Work in progress: memory-saving DIFFormer-s layer (forward + LayerNorm backward done, not yet used by the model). Self-test: `uv run python -m hgnn_tc.ops.difformer_stack`
 - `kernels/` — Reserved for Phase-2+ fused Hopper CUDA/PTX kernels
 - `scripts/` — NURC Explorer Slurm jobs (`h200_smoke.sbatch`, `h200_phase1.sbatch`)
