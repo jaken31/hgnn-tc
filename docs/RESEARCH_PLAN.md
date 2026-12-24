@@ -4,7 +4,7 @@
 **Two-Paper Roadmap:**
 - **Paper 1 (Characterization):** **IISWC '27** *(~late May 2027; check CFP — keep custom kernel design out so Paper 2 is not scooped)*
 - **Paper 2 (Fused Kernel):** **PPoPP '28** *(~early Aug 2027; check CFP — SC '27 in April is too tight for fwd+bwd+baselines)*  
-**Updated:** 2026-12-23
+**Updated:** 2026-12-24
 
 ---
 
@@ -117,7 +117,7 @@ Build primarily in **CUDA C++** (wired as a `torch.library` C++ extension) in tw
 1. **Pass 1 (Fused QKV + Global Summaries):** Single `Linear(D, 3*D)` (`192 FLOP/Byte`) + fused reductions for `||Q||_2`, `||K||_2`, `k_mean`, `v_mean`, and `KV = (K^T V)/N` (128 KB).
 2. **Pass 2 (Fused Local SpMM + Global Attention + Epilogue):** SpMM (`A @ V`) fused in-register with global attention `(Q·KV + v_mean)/(Q·k_mean + 1)`, branch blend, residual add, `LayerNorm`, and `Dropout` — writing only the final layer output (and pre-dropout `LN(y)` for backward).
 3. **Two-Pass Zero-SpMM-Recomputation Backward:**
-   - **Dropout-after-LayerNorm constraint:** Because `Dropout` zeroes dropped entries after `LayerNorm`, backward **cannot** invert `LayerNorm` from post-dropout output. Save **pre-dropout `LN(y)`** (or `y`) + `rstd` and regenerate the dropout mask from its Philox RNG seed.
+   - **Dropout-after-LayerNorm constraint:** Because `Dropout` zeroes dropped entries after `LayerNorm`, backward **cannot** invert `LayerNorm` from post-dropout output. Save **pre-dropout `LN(y)`** (or `y`) + `rstd` and regenerate the dropout mask from its Philox RNG seed. The PyTorch reference (`src/hgnn_tc/ops/difformer_stack.py`) saves the pre-affine normalized output (`x_hat`) + per-node `spread` (`1/rstd`), since `LN(y)` is recomputed from `x_hat` and the learned scale/shift.
    - Backward Pass 1 computes `LN`/residual/blend gradients + whole-graph reduction gradients (`dKV`, `dk_mean`, `dv_mean`, norm grads) and runs `A^T @ dY` SpMM (never needing forward `gcn_out`).
    - Backward Pass 2 finishes `dQ`, `dK`, `dV` and weight gradients (with optional QKV recomputation vs. saving traded against VRAM).
 
@@ -134,6 +134,12 @@ Build primarily in **CUDA C++** (wired as a `torch.library` C++ extension) in tw
 - [ ] Run controlled cross-generation baseline sweep across **A100, H100, H200 (Explorer), and B200 (AICR)** (testing the `H100→H200` bandwidth scaling and generational hypothesis).
 
 ### Track B — Fused Kernel Paper (**PPoPP '28**, ~Aug 2027)
+- [ ] **PyTorch reference for the kernel** (`src/hgnn_tc/ops/difformer_stack.py`): unfused, blockwise version used to check the backward math and later the CUDA kernel's outputs.
+  - [x] Forward: blockwise global attention, SpMM and full layer, matching `DIFFormerS.forward_layer` (FP32, CPU, small random graph, dropout off)
+  - [x] `LayerNorm` forward/backward from saved `x_hat` + `spread`
+  - [ ] Backward through branch blend, SpMM and global attention
+  - [ ] Full 4-layer stack with seeded dropout replay
+  - [ ] On/off switch in the model, then `ogbn-products` VRAM measurement
 - [ ] Implement fused forward + two-pass zero-SpMM-recomputation backward `DIFFormerLayer` in **portable CUDA C++** (`cp.async` + warp-shuffle `LayerNorm` + Philox `Dropout` via `torch.library` C++ extension); verify exact parity and byte-model predictions.
 - [ ] Validate new capability: train full-batch **8L/1H** and **4L/4H** `DIFFormer-s` on `ogbn-products` and compare accuracy vs. official mini-batch training.
 - [ ] Specialize the Pass-2 forward & Backward-Pass-1 SpMM inner loops with **Hopper `WGMMA`/`TMA` PTX** (compact `col_ids` + hub adaptive segmentation), verified via `nvcc --ptxas-options=-v` and `cuobjdump -sass`; generalize to `H=4`, `D ∈ {128, 256, 512}`, and `SGFormer`/`Polynormer` (LN or 2-pass BN per accuracy results).
