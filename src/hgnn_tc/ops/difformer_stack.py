@@ -1,5 +1,7 @@
 import torch
 
+from hgnn_tc.ops.csr_spmm import _csr_spmm_raw
+
 @torch.no_grad()
 def build_summary(h, conv, block=65536):
     N, D = h.shape
@@ -39,18 +41,38 @@ def global_attention(h, conv, block=65536):
         out[start:start + block] = top / bottom.unsqueeze(1)
     return out
 
+@torch.no_grad()
+def neighbour_sum(h, conv, graph, block=65536):
+    crow, col, val = graph
+    v = torch.empty_like(h)
+
+    for start in range(0, h.shape[0], block):
+        rows = h[start:start + block]
+        v[start:start+ block] = conv.wv(rows).float()
+    return _csr_spmm_raw(crow, col, val, v)
+
 def _self_test():
     from hgnn_tc.models.difformer import DIFFormerConv
+    from hgnn_tc.ops.csr_spmm import _make_random_sym_csr
 
     torch.manual_seed(0)
     h = torch.randn(1000, 256)
     conv = DIFFormerConv(256, graph_weight=0.0)   # 0 = attention only, no neighbours
+
+    # Test 1: attention
     with torch.no_grad():
         expected = conv(h, lambda v: torch.zeros_like(v))
     got = global_attention(h, conv, block=64)
-
-    assert torch.allclose(got, expected, atol=1e-5), "answers differ"
+    assert torch.allclose(got, expected, atol=1e-5), "attention differs"
     print("[difformer_stack] blocked attention matches: OK")
+
+    # Test 2: neighbour sum
+    crow, col, val, A = _make_random_sym_csr(1000, 16, h.device, torch.float32)
+    with torch.no_grad():
+        expected = A @ conv.wv(h)
+    got = neighbour_sum(h, conv, (crow, col, val), block=64)
+    assert torch.allclose(got, expected, atol=1e-5), "neighbour sum differs"
+    print("[difformer_stack] neighbour sum matches: OK")
 
 
 if __name__ == "__main__":
