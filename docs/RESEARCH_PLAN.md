@@ -1,136 +1,139 @@
-# HGNN-TC Research Plan & Results Ledger
+# HGNN-TC: Research Plan & H200 Results
 
-**Project:** `hgnn-tc` — End-to-End Hopper/Blackwell Characterization and Tensor Core Co-Execution of Hybrid GNNs / Graph Transformers  
-**Lab / Hardware:** NUCAR (Northeastern University) · NURC Explorer (`A100`, `L40`, `H100`, `H200`) & AICR (`B200`, `RTX Pro 6000`)  
-**Target Venues:** **ISPASS / IISWC** (Characterization + Generational Scaling + Prototype) · **IPDPS / ICS / PACT / HPCA / SC / MLSys** (Full Fused Forward+Backward Hopper Kernel)  
-**Last Updated:** 2026-12-22
-
----
-
-## 1. Research Thesis
-
-Modern AI GPUs (NVIDIA Hopper H200, Blackwell B200) dedicate the vast majority of compute silicon to **Tensor Cores** (~989 TFLOP/s BF16 on H200 vs. ~67 TFLOP/s on CUDA cores — a ~15× gap). **Hybrid GNNs / Graph Transformers** (`DIFFormer-s`, `SGFormer`, `Polynormer`, `Exphormer`) are replacing plain MPNNs on large graphs by combining a **sparse local graph branch** (SpMM or sparse edge attention) with a **dense global Transformer branch** (linear attention) inside every layer.
-
-### Core Claims
-1. **The Compiler Blind Spot & Sparse–Dense Boundary Tax:** Even after removing framework overhead with prebuilt `int32` CSR, `BF16`, `torch.compile(mode="max-autotune")`, and CUDA Graphs, **~75% of H200 GPU time on `DIFFormer-s` still never touches a Tensor Core** (`30.2%` `cuSPARSE` SpMM + `45.1%` unfused elementwise/norm/reduction glue). Because `cuSPARSE` is an opaque binary library call, `torch.compile` cannot fuse across the sparse–dense boundary, forcing full-graph intermediate tensors to round-trip through HBM.
-2. **Why Drop-In Tensor Core SpMM Alone Hits Amdahl's Law:** On sparse graphs like `ogbn-arxiv`, bare SpMM is only ~29–33% of a compiled `DIFFormer-s` layer. Even a 2× faster standalone drop-in SpMM yields only `~1.17×` end-to-end speedup unless paired with sparse–dense fusion. Combining **Hopper Tensor Core SpMM** with **sparse–dense fusion** attacks **73.7% of the compiled pure-BF16 layer** (and ~90%+ of end-to-end training).
-3. **Zero-SpMM-Recomputation Activation Memory Reduction:** On `ogbn-products` (2.45M nodes, $D=256$), the official `DIFFormer`/`SGFormer`/`Polynormer` repos fall back to mini-batching because full-graph activations explode. Even after `torch.compile` (AOTAutograd min-cut) and pure `bf16`, 4-layer 1-head `DIFFormer-s` still saves `~48 GB` of node activations (`~57 GB` total VRAM; eager `amp_bf16` hit `92.4 GB`), while deeper (`8L/1H: ~105 GB`) and multi-head (`4L/4H: ~150+ GB`) configs OOM on 80 GB H100/A100 and 140 GB H200 respectively. Because the local SpMM branch ($A \cdot V$) combines linearly with the global attention branch, **backward never needs the forward SpMM output** (`gcn_out`), and global attention compresses into tiny $O(D^2)$ summaries (`KV` = 128 KB). A fused kernel cuts activation VRAM by **~2.2×–3× over `torch.compile(bf16)` with zero SpMM recomputation**, strictly dominating both `torch.compile` and `torch.utils.checkpoint` on the Speed–Memory Pareto frontier.
-4. **Architectural Co-Design Insight (`BatchNorm` vs. `LayerNorm`):** `BatchNorm1d` (in `SGFormer`'s GCN branch and `Polynormer`'s default `post_bn=True`) requires whole-graph statistics across all $N$ nodes immediately after SpMM, creating a grid-wide synchronization barrier that blocks single-pass epilogue fusion. `LayerNorm` + shared `V` (`DIFFormer-s`) enables clean single-pass fusion.
-5. **Generational Divergence (Extension for ISPASS/IISWC):** Across `A100 → H100 → H200 → B200`, Tensor Core BF16 FLOP/s scales **7.2×** while HBM bandwidth scales only **4.0×** (and H100 vs. H200 isolates pure +43% HBM3→HBM3e bandwidth on identical Hopper SMs). Consequently, the 0%-TC sparse+glue share grows worse every GPU generation unless sparse and dense branches are fused onto Tensor Cores.
+**NUCAR (Northeastern University)** · **Hardware:** NURC Explorer (`A100`, `L40`, `H100`, `H200`) & AICR (`B200`)  
+**Two-Paper Roadmap:**
+- **Paper 1 (Characterization):** **IISWC '27** *(~late May 2027; check CFP — keep custom kernel design out so Paper 2 is not scooped)*
+- **Paper 2 (Fused Kernel):** **PPoPP '28** *(~early Aug 2027; check CFP — SC '27 in April is too tight for fwd+bwd+baselines)*  
+**Updated:** 2026-12-23
 
 ---
 
-## 2. Positioning & Literature Gap
+## Executive Summary
 
-| Prior Work | Focus | How `hgnn-tc` Differs |
-|---|---|---|
-| **Fomina et al. (ICML '26 Spotlight)** | IO-aware fused CSR kernels with SRAM online-softmax + backward recomputation for SpMM, reductions, `GATv2`, and sparse Graph Transformers. | Solves $O(\|E\| \cdot H)$ edge-softmax OOMs (`GATv2` / `Exphormer`), **not** parallel SpMM + dense global linear attention (`DIFFormer-s`, `SGFormer`, `Polynormer`). *(Strong drop-in SpMM baseline to evaluate against.)* |
-| **Fused3S, DF-GNN, SpG-Attention (SC '26), GALA** | Edge-wise **3S sparse softmax attention** (`SDDMM → Softmax → SpMM`) for GAT / Exphormer. | Strictly 3S edge-softmax; do **not** target parallel **SpMM + Dense Global Linear Attention** Hybrid GNNs. |
-| **TorchGT (SC '24), BudgetGT (2026)** | Distributed multi-GPU full-graph GT training using approximate attention (*Dual-interleaved Attention*, budgeted random-walk sampling) + memory planners. | Modify the attention algorithm (lossy approximations) and distribute across multiple GPUs; do **not** perform lossless single-GPU linear-GT kernel fusion. |
-| **FlashAttention 1/2/3, FlashLinearAttention (FLA)** | Dense quadratic attention or **causal 1D chunkwise** linear attention for LLMs. | Graph linear attention is **non-causal (whole-graph)** and coupled in parallel with an irregular sparse SpMM sharing `V`. |
-| **VCSR-TC / VCSR-WGMMA (NUCAR), DTC-SpMM, cuTeSpMM** | Standalone drop-in Tensor Core SpMM kernels (unstructured pruning or standalone $A \cdot X$). | Drop-in SpMM alone hits the sparse–dense boundary wall on Hybrid GNNs; `hgnn-tc` builds on lossless TC-SpMM by fusing the dense global branch and epilogue (forward + backward). |
-| **MaxK-GNN (ASPLOS '24), EXACT, RevGNN, SAR** | Lossy top-$k$ sparsity / lossy activation compression / reversible architecture changes / distributed rematerialization. | `hgnn-tc` is **100% lossless** on unmodified Hybrid GNN math on a single GPU. |
-| **`torch.utils.checkpoint`** | Generic layer activation checkpointing. | Re-runs expensive irregular SpMM during backward (+30–50% slowdown); `hgnn-tc` avoids SpMM recomputation completely. *(Mandatory evaluation baseline.)* |
+Modern **Hybrid GNNs / Graph Transformers** (`DIFFormer-s`, `SGFormer`, `Polynormer`, `Exphormer`) pair a sparse local graph branch with a dense global Transformer branch in every layer. At typical graph hidden widths ($D = 256$), even standalone dense BF16 GEMMs have an arithmetic intensity of only **128 FLOP/Byte**—below the H200's **206 FLOP/Byte** ridge point—making the entire layer **HBM-bandwidth and activation-memory bound**.
+
+Even after applying prebuilt `int32` CSR, `BF16`, `torch.compile(mode="max-autotune")`, and CUDA Graphs, compilers cannot fuse across the opaque `cuSPARSE` SpMM call, forcing full-graph intermediate tensors to round-trip through HBM and inflating activation memory on `ogbn-products` (2.45M nodes) to the point where official repos fall back to mini-batching on 80 GB GPUs.
+
+Because standalone GPU SpMM is heavily crowded (`FlashSparse`, `Voltrix`, `Libra`, `TileSpMM`, `AsyncSparse`) and 3S edge-softmax attention is already covered (`Fomina et al. ICML '26`, `SpG-Attention SC '26`, `DF-GNN`), **`hgnn-tc`** targets the open gap above them: **bandwidth- and memory-optimal sparse–dense fusion for linear-attention Hybrid GNNs**, built in **CUDA C++** (portable CUDA C++ first to lock down math/memory across GPU generations, then Hopper `WGMMA`/`TMA` PTX specialization).
 
 ---
 
-## 3. Experimental Methodology
+## 1. Core Research Story (Bytes & Memory First)
 
-### Benchmark Matrix
-- **Anchor Graphs (3 Regimes, all verified symmetric `int32` CSR):**
-  1. `ogbn-arxiv` — 169,343 nodes, 2.32M edges (avg deg 13.7): sparse, L2-adjacent, glue/fusion-heavy.
-  2. `reddit` — 232,965 nodes, 114.6M edges (avg deg 492.0): dense/hub-skewed, SpMM-dominated.
-  3. `ogbn-products` — 2,449,029 nodes, 123.7M edges (avg deg 50.5): pure HBM3e streaming & VRAM gate.
-- **Models (Official Reference Math, $D=256$):**
-  1. `DIFFormer-s` (4L, `heads=1`, `use_graph=True`, shared `V`, global L2 norm, `LayerNorm`)
-  2. `SGFormer` (3L GCN with `BatchNorm1d` ‖ 1L global linear attention with `LayerNorm`)
-  3. `Polynormer-GCN` (7L local GCN with `BatchNorm1d` + multiplicative `LN(h * x)` + 2L global sigmoid attention)
-  4. `Polynormer-GAT` (7L local GAT + 2L global attention — edge-attention reference)
-  5. `Exphormer` (4L, 4H sparse attention over local + 5-regular Hamiltonian expander + 4 virtual nodes)
-- **Optimization Ladder (Rungs) & Ablations:**
-  - `opt-level 0`: Official eager PyG COO `edge_index`, `FP32`.
-  - `opt-level 1`: Prebuilt symmetric `int32` CSR (or dst-sorted edges), `amp_bf16` and pure `bf16`.
-  - `opt-level 2`: `torch.compile(mode="max-autotune", dynamic=False)` + CUDA Graphs, `amp_bf16` and pure `bf16`.
-  - `microbench`: Times forward+backward of `(1) full layer`, `(2) bare SpMM`, `(3) linear projections` on identical tensors to compute `fusion_ceiling = layer_ms / (spmm_ms + proj_ms)`.
-  - *(Phase 2 baselines to add)*: `torch.compile + torch.utils.checkpoint` and direct tuned `cuSPARSE` (`ALG2`/`ALG3`).
-
-### Measurement & Profiling Guardrails (100% User-Space on NURC)
-- Separate processes for unperturbed timing (`--mode bench`, `torch.cuda.Event`, 20 warmup + 50 timed steps) and tracing (`--mode nsys`).
-- `nsys profile --sample=none --cpuctxsw=none --trace=cuda,nvtx --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop` — `--cuda-graph-trace=node` is required so compiled CUDA Graph kernels appear in `CUPTI_ACTIVITY_KIND_KERNEL`.
-- `parse_nsys.py` drops boundary steps (`steps[1:-1]`), merges overlapping GPU intervals (`host_gap_ms = wall_ms - merged_gpu_active_ms`), and audits unclassified GPU time (`< 1%` gate).
-- Precomputed integer `train_idx` eliminates per-step boolean-mask GPU→CPU syncs.
-- `LD_PRELOAD` is temporarily popped around `triton.runtime.build.platform_key()` during `nsys` + `opt-level 2` runs to prevent profiler injection failures.
-- **VRAM Reporting Note:** Under `opt-level 2` CUDA Graphs, `reset_peak_memory_stats()` after warmup misses static graph-pool allocations in `peak_vram_gb`; use `peak_reserved_gb` (or read peak allocated before reset) for true Rung-2 VRAM.
+1. **Lead With HBM Bytes, Not Tensor Core Share:** At $D = 256$, a BF16 $(N, 256) \times (256, 256)$ GEMM moves $4ND$ bytes for $2ND^2$ FLOPs (`128 FLOP/Byte < 206` H200 ridge point). The core bottleneck is **redundant HBM round-trips at compiler-opaque sparse–dense boundaries** (`cuSPARSE` SpMM ↔ global attention ↔ `LayerNorm`) plus activation VRAM—not lack of Tensor Core FLOPs.
+2. **Per-Layer Amdahl Wall of Standalone SpMM:** On sparse `ogbn-arxiv` (avg deg 13.7), bare SpMM is roughly a third of a compiled `DIFFormer-s` layer (`~1.09 ms` out of `~3.35 ms`). Accelerating SpMM alone hits a tight **per-layer** ceiling unless the surrounding HBM round-trips are fused away too. *(On dense `reddit`, avg deg 492, SpMM dominates directly.)*
+3. **Activation Memory & New Full-Batch Capability:** On `ogbn-products`, official `DIFFormer`/`SGFormer`/`Polynormer` repos use mini-batching on 80 GB GPUs (4L/1H `DIFFormer-s` fits full-batch on a 140 GB H200 at `92.4 GB` eager `amp_bf16`, and `~55–63 GB` **projected** under `torch.compile` min-cut). Because the local SpMM branch ($A \cdot V$) enters linearly and global attention compresses into a 128 KB $O(D^2)$ summary (`KV`), backward never needs forward `gcn_out`:
+   - *At 4L/1H:* Matches PyTorch selective activation checkpointing VRAM (`~24–31 GB` **projected**) **without** the recomputation slowdown.
+   - *At 8L/1H (`~105 GB` **projected**) or 4L/4H (`~150+ GB` **projected**):* Unlocks **full-batch `ogbn-products` training** where compiled PyTorch OOMs—testing whether full-batch beats official mini-batch accuracy.
+4. **Generality via Normalization Co-Design (`BatchNorm` vs. `LayerNorm`):** `BatchNorm1d` (in `SGFormer` GCN and default `Polynormer`) requires whole-graph statistics across all $N$ nodes right after SpMM, blocking single-pass fusion. Rather than changing published models without evidence, we will run an **accuracy experiment** replacing `BatchNorm1d` with `LayerNorm` on `ogbn-arxiv` and `ogbn-products`:
+   - If accuracy holds → normalization-for-fusibility becomes a genuine co-design contribution covering **3 models**.
+   - If accuracy drops → implement and measure a **two-pass BatchNorm** kernel honestly.
+5. **Cross-Generation Scaling Hypothesis (`A100 → H100 → H200 → B200`):** Because bandwidth-bound ops scale with HBM bandwidth (`4.0×` A100→B200) while compute-bound ops at wider $D$ scale with Tensor Cores (`7.2×`), we treat generational shift in the non-GEMM share as a **hypothesis to test empirically**—using **`H100` vs. `H200`** (identical SMs, `+43%` HBM3→HBM3e bandwidth) as a clean bandwidth-sensitivity test. *(Note: `WGMMA` is Hopper-only `sm_90a`, while Blackwell uses `tcgen05`; cross-generation runs cover baselines and the portable CUDA C++ kernel.)*
 
 ---
 
-## 4. Phase 1 H200 Results Ledger (Verified)
+## 2. Related Work & Where `hgnn-tc` Fits
 
-### 4.1 Graph Cache & Symmetry Gate (`Job 12837745`, H200 140 GB, CUDA 12.8)
-| Graph | Nodes ($N$) | Features ($F$) | Classes ($C$) | Undirected Edges ($E$) | Avg Deg | `A_csr` nnz (`int32`) | Exphormer $E_{\text{exp}}$ | Symmetry Check |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `ogbn-arxiv` | 169,343 | 128 | 40 | 2,315,598 | 13.7 | 2,484,941 | 4,686,404 | **PASS** |
-| `reddit` | 232,965 | 602 | 41 | 114,615,892 | 492.0 | 114,848,857 | 117,877,406 | **PASS** |
-| `ogbn-products` | 2,449,029 | 100 | 47 | 123,718,024 | 50.5 | 126,167,053 | 158,004,434 | **PASS** |
+| Area | Representative Papers (2024–2026/27) | What They Solve | Why `hgnn-tc` Is Distinct |
+|---|---|---|---|
+| **Standalone TC / Heterogeneous SpMM** | **Libra** (Shi et al., IEEE 11821460, TCU+CUDA 2D split), **FlashSparse** (PPoPP '25), **Voltrix** (Xia et al., ATC '25, TMA+`mbarrier`), **TileSpMM** (Zeng et al., ICPP '26 Best Paper, 64/16/8 tiles), **AsyncSparse** ('26, TMA+`WGMMA`), **DTC-SpMM** (ASPLOS '24), **Uni-STC** (HPCA '26, new hardware), **VCSR-WGMMA** (NUCAR) | Fast drop-in SpMM/SDDMM for classic GNNs (GCN/DGL). | Crowded space that hits a per-layer Amdahl ceiling on sparse Hybrid GNNs unless fused with the parallel global branch. *(Use tuned/cached cuSPARSE, ICML '26, or Libra/VCSR-WGMMA as fair drop-in baselines.)* |
+| **IO-Aware 3S Edge-Softmax Attention** | **Fomina et al.** (ICML '26 Spotlight, SRAM online-softmax CSR), **SpG-Attention** (Ma et al., SC '26), **GALA** (Lenadora et al., OOPSLA '25), **Fused3S**, **DF-GNN** | Fused `SDDMM → Softmax → SpMM` + backward recomputation eliminating $O(\|E\| \cdot H)$ edge OOMs (`GATv2`, `Exphormer`). | Targets 3S edge-softmax attention only—does **not** fuse parallel **SpMM + whole-graph linear attention** (`DIFFormer-s`, `SGFormer`, `Polynormer`). |
+| **Sparse Transformer Fusion** | **STOF** (PPoPP '26, `arXiv:2506.06095`) | Dynamic row/block kernels + two-stage fusion compilation templates for **sparse-masked MHA inference** on GPU. | Inference-only sparse-masked MHA; does **not** handle full forward+backward training or parallel SpMM + dense linear attention. |
+| **Distributed / Approximate GTs** | **TorchGT** (Zhang et al., SC '24), **Lin et al.** (DAC '26, `arXiv:2604.16715`, `GP-AG`/`GP-A2A`), **BudgetGT** ('26) | Multi-GPU graph parallelism and/or approximate attention (dual-interleaved, random-walk budgets). | Multi-GPU sharding and/or lossy approximations; not lossless single-GPU kernel fusion. |
+| **LLM Linear Attention** | **FlashAttention 1–3**, **FlashLinearAttention (FLA)** | Dense quadratic or **1D causal** sequence attention. | Graph linear attention is non-causal (whole-graph) and coupled in parallel with irregular SpMM sharing `V`. |
+| **Memory-Saving GNNs & PyTorch Baselines** | **MaxK-GNN** (ASPLOS '24), **EXACT**, **RevGNN**, **SAR**, Apex `memory_efficient` LN, **selective `torch.utils.checkpoint`** | Lossy sparsity/compression, reversible models, distributed rematerialization, or PyTorch checkpointing. | Either lossy, modifies architecture, or (selective checkpointing) trades extra compute for memory. *(Selective checkpointing + memory-efficient LN is a mandatory baseline.)* |
 
-- `csr_spmm` self-test on H200: FP32 parity **OK**, BF16 parity **OK**, `torch.compile(mode="max-autotune", fullgraph=True)` **OK (0 graph breaks)**.
-
-### 4.2 `ogbn-arxiv` `DIFFormer-s` End-to-End & `nsys` Breakdown (Rung 2 Compiled)
-- **`amp_bf16`:** `fwd = 4.89 ms`, `train = 14.63 ms` (`p10=14.62`, `p90=14.65`), `peak_reserved = 4.36 GB`
-- **Pure `bf16`:** `fwd = 4.76 ms`, `train = 14.41 ms` (`p10=14.40`, `p90=14.43`), `peak_reserved = 4.14 GB` *(only 1.5–2.5% faster than `amp_bf16` — proves compiled baseline is fair)*
-- **`nsys` kernel audit (`amp_bf16` Rung 2, `--cuda-graph-trace=node`):**
-  - `wall = 15.11 ms`, `gpu_active = 14.41 ms`, `host_gap = 0.70 ms` (**4.64%**), **`unclassified_gpu = 0.00%`**
-  - **GPU time split:** **24.68%** Dense Tensor Core GEMMs · **30.19%** Sparse 0%-TC (`cuSPARSE`) · **45.13%** Elementwise/Norm/Reduction 0%-TC (**75.32% total 0%-TC**)
-
-### 4.3 `ogbn-arxiv` Single-Layer Microbenchmark (`fusion_ceiling`, $D=256$)
-| Model | Rung | Precision | Full Layer (`ms`) | Bare SpMM (`ms`) | Projections (`ms`) | Unfused Glue (`ms`, `%`) | Fusion-Only Ceiling | Est. Layers Total (`ms`) |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| **`DIFFormer-s`** (4L) | 1 (eager) | `amp_bf16` | 9.716 | 0.947 | 1.153 | 7.616 (78.4%) | **4.63×** | 38.86 |
-| **`DIFFormer-s`** (4L) | 1 (eager) | `bf16` | 9.031 | 0.947 | 0.935 | 7.150 (79.2%) | **4.80×** | 36.13 |
-| **`DIFFormer-s`** (4L) | **2 (compiled)** | `amp_bf16` | 3.672 | 1.082 | 1.048 | 1.542 (42.0%) | **1.72×** | 14.69 |
-| **`DIFFormer-s`** (4L) | **2 (compiled)** | **`bf16`** | **3.352** | **1.086** | **0.882** | **1.385 (41.3%)** | **1.70×** | **13.41** |
-| `SGFormer` (3L GCN) | 1 (eager) | `amp_bf16` | 2.129 | 0.951 | 0.357 | 0.821 (38.6%) | 1.63× | 6.39 |
-| `SGFormer` (3L GCN) | 1 (eager) | `bf16` | 1.767 | 0.948 | 0.160 | 0.658 (37.2%) | 1.59× | 5.30 |
-| `SGFormer` (3L GCN) | 2 (compiled) | `amp_bf16` | 2.008 | 1.086 | 0.459 | 0.463 (23.1%) | 1.30× | 6.02 |
-| `SGFormer` (3L GCN) | 2 (compiled) | `bf16` | 1.767 | 1.085 | 0.370 | 0.312 (17.6%) | 1.21× | 5.30 |
-| `Polynormer-GCN` (7L) | 1 (eager) | `amp_bf16` | 4.223 | 0.949 | 1.050 | 2.224 (52.7%) | 2.11× | 29.56 |
-| `Polynormer-GCN` (7L) | 1 (eager) | `bf16` | 3.478 | 0.948 | 0.812 | 1.719 (49.4%) | 1.98× | 24.35 |
-| `Polynormer-GCN` (7L) | 2 (compiled) | `amp_bf16` | 2.686 | 1.087 | 1.017 | 0.582 (21.7%) | 1.28× | 18.80 |
-| `Polynormer-GCN` (7L) | 2 (compiled) | `bf16` | 2.479 | 1.089 | 0.860 | 0.530 (21.4%) | 1.27× | 17.35 |
-
-**Decision:** **`DIFFormer-s` is locked in as the primary Phase-2 kernel target.** Even in pure `bf16` + `torch.compile`, `DIFFormer-s` retains **41.3% unfused glue** (`1.70×` fusion-only ceiling) and **73.7% combined SpMM + glue** (`3.8×` combined ceiling), whereas `SGFormer` (`1.21×`) and `Polynormer-GCN` (`1.27×`) are already mostly fused by Inductor and blocked by `BatchNorm1d`.
-
-### 4.4 `ogbn-products` VRAM Gate (Rung 1 Eager `amp_bf16`, $D=256$, H200 140 GB)
-| Model | Forward (`ms`) | Full Train Step (`ms`) | Peak Allocated (`GB`) | Peak Reserved (`GB`) | Status |
-|---|---:|---:|---:|---:|---|
-| **`DIFFormer-s`** (4L, 1H) | 250.3 | **816.8** | **92.42** *(eager)* | **98.56** | **OK** *(see compiled VRAM audit below)* |
-| **`SGFormer`** (3L+1L, 1H) | 147.1 | 373.2 | 57.84 | 59.68 | OK |
-| **`Polynormer-GCN`** (7L+2L, 1H) | 380.0 | **917.4** | **122.47** *(eager)* | **125.41** | **OK** |
-| **`Polynormer-GAT`** (7L+2L, 1H) | — | — | >72.2 (+120.3 req) | — | **OOM on 140 GB H200** *(unfused PyG edge attention)* |
-| **`Exphormer`** (4L, 4H) | — | — | >99.1 (+75.3 req) | — | **OOM on 140 GB H200** *(unfused 3S edge attention)* |
-
-**Rigorous `DIFFormer-s` VRAM Audit (Projected from `saved_tensors_hooks` + `aot_eager` min-cut to $N=2.45\text{M}$):**
-- **Eager `amp_bf16`:** `93.5 GB` peak (matches H200 `92.42 GB` within ~1%; ~20 GB came from eager `.float()` copies in `vector_norm`, now fixed via `vector_norm(..., dtype=torch.float32)`, and ~15 GB from FP32 `LayerNorm` outputs).
-- **`torch.compile` min-cut (4L, 1H):** **`62.7 GB` (`amp_bf16`) / `54.9 GB` (pure `bf16`)** (+~2 GB graph → **fits on 80 GB H100/A100**, though still 96% activation bloat for a `<10 MB` model!).
-- **`torch.utils.checkpoint` (4L, 1H, pure `bf16`):** `31.0 GB` peak (at the cost of re-running SpMM during backward).
-- **True compiled OOM regimes (`torch.compile` pure `bf16`):** **`8L/1H` (~105 GB → OOMs on 80 GB H100/A100)** and **`4L/4H` (~150+ GB → OOMs even on 140 GB H200)** — whereas zero-SpMM-recomputation fusion stays at **`~24–28 GB` (4L/1H)** and **`~35–45 GB` (8L/1H or 4L/4H)**. Exact H200 Rung-2 `ogbn-products` VRAM will be confirmed directly in `h200_phase1.sbatch`.
-- *(Note: `Polynormer-GAT` and `Exphormer` OOMs above are unfused PyTorch baselines; IO-aware 3S edge-softmax kernels like Fomina et al. ICML '26 / DF-GNN already address that specific $O(|E|)$ bottleneck.)*
+*Watchlist:* Check **PPoPP '27**, **HPCA '27**, and **ASPLOS '27** camera-ready lists in Jan–Feb 2027 as proceedings publish.
 
 ---
 
-## 5. Phased Execution Roadmap
+## 3. Experimental Methodology & Fair Baselines
 
-### Phase 1 — Multi-Regime & Multi-Generation Characterization *(Current)*
-- [x] Build graph loaders, symmetric `int32` CSR builder, compile-safe `csr_spmm`, 5 official-math models, `bench`/`nsys`/`microbench` runner, and SQLite parser.
-- [x] Complete H200 smoke validation (`Job 12837745`) confirming 0 graph breaks, 0% unclassified kernels, `DIFFormer-s` target selection, and `ogbn-products` VRAM cliff.
-- [ ] Run full 3-graph H200 sweep (`sbatch scripts/h200_phase1.sbatch`) → analyze `summary_{ogbn-arxiv,reddit,ogbn-products}.csv` and `microbench_*.jsonl`.
-- [ ] Add `torch.utils.checkpoint` baseline + multi-head (`H=4`) / depth (`8L`) VRAM scaling check on `ogbn-products`.
-- [ ] *(Generational extension for ISPASS/IISWC)* Run the same Phase-1 sweep on **A100**, **H100**, and **Blackwell B200 (AICR)** to measure Ampere→Hopper→Blackwell 0%-TC divergence and H100→H200 pure-HBM bandwidth scaling.
+### Anchor Graphs (All Verified Symmetric `int32` CSR)
+| Graph | Nodes ($N$) | Edges ($E$) | Avg Deg | Regime |
+|---|---:|---:|---:|---|
+| `ogbn-arxiv` | 169,343 | 2.32M | 13.7 | Sparse, L2-adjacent, boundary-tax heavy |
+| `reddit` | 232,965 | 114.6M | 492.0 | Dense, hub-skewed, SpMM-dominated |
+| `ogbn-products` | 2,449,029 | 123.7M | 50.5 | Pure HBM3e streaming & VRAM stress test |
 
-### Phase 2 — Lossless Fused Hopper Tensor Core Kernel (`kernels/`)
-Target: **`DIFFormerLayer`** (2-pass forward + zero-SpMM-recomputation backward):
-1. **Pass 1 (Projections + Whole-Graph Summaries):** Fused QKV GEMM (`[Q, K, V] = h @ W_qkv`) + fused global reductions (`||Q||_2`, `||K||_2`, `k_mean`, `v_mean`, `KV = (K^T V)/N` = 128 KB).
-2. **Pass 2 (Hero Fused Hopper Kernel):** Hopper Tensor Core SpMM (`A @ V`, building on lossless compact-`col_ids` / `WGMMA` tiles) fused in-register with global linear attention (`(Q·KV + v_mean) / (Q·k_mean + 1)`), branch blending, residual add, `LayerNorm`, and `Dropout` — writing only the final layer output to HBM.
-3. **Milestone 2a:** Forward fused kernel + numerical parity vs. PyTorch + forward speedup across all 3 graphs.
-4. **Milestone 2b:** Zero-SpMM-recomputation fused backward kernel + end-to-end training speedup & ~2.2×–3× VRAM reduction vs. `torch.compile(bf16)`, `torch.utils.checkpoint`, tuned `cuSPARSE`, and Fomina et al. (ICML '26) drop-in SpMM.
-5. **Milestone 2c:** Generalize to `H=4`, `D ∈ {128, 256, 512}`, and `Polynormer(post_bn=False)` / `SGFormer` LN ablation; verify lossless training accuracy.
+### Models & Baselines
+- **Models (Official Math, $D=256$):** `DIFFormer-s` (4L, 1H, shared `V`, `LayerNorm`), `SGFormer` (3L `BatchNorm1d` GCN ‖ 1L global attn), `Polynormer-GCN` (7L `BatchNorm1d` GCN + `LN(h*x)` → 2L global), `Polynormer-GAT` (7L GAT → 2L global), `Exphormer` (4L, 4H local + expander + 4 virtual nodes).
+  - *Config note:* Match official per-dataset `graph_weight` for accuracy runs (`DIFFormer` defaults to plain sum `graph_weight=-1` and tunes `0.8`; `SGFormer` PyG defaults to `0.5` and OGB scripts tune `{0.5, 0.8}`).
+- **Optimization Rungs:** `0` = eager PyG COO `FP32`; `1` = prebuilt CSR + `amp_bf16`/`bf16`; `2` = `torch.compile(max-autotune)` + CUDA Graphs + `amp_bf16`/`bf16`.
+- **Strong Kernel-Paper Baselines (Give PyTorch the Same Easy Wins):**
+  1. Combined QKV linear (`Linear(D, 3*D)`, boosting GEMM AI from `128 → 192 FLOP/Byte`)
+  2. `AdamW(fused=True)`
+  3. Cached/tuned `cuSPARSE` (`ALG2`/`ALG3`) and Fomina et al. (ICML '26) drop-in SpMM
+  4. Selective activation checkpointing (recompute QKV, never save `gcn_out`) + memory-efficient `LayerNorm`
+- **Measurement Protocol & Fixes:**
+  - Separate `bench` (`torch.cuda.Event`, 20 warmup + 50 timed) and `nsys` (`--cuda-graph-trace=node`) runs; precomputed integer `train_idx`.
+  - **Per-Layer Accounting Fix:** Isolated single-layer microbenchmarks suffer ±10% CUDA Graph input-copy overhead (`~0.04 ms` per 87 MB copy) and lose cross-layer fusion. Replace with **`per_layer_cost = (step_8L − step_4L) / 4`** on the real compiled model, split using real `nsys` kernel groups, passing `layers × per_layer + rest == step_time` for every precision.
+  - **Auto-Generated Tables:** Generate all doc tables directly from JSONL/CSV outputs via script to prevent transcription mismatches.
+  - **Rung-2 VRAM Note:** `reset_peak_memory_stats()` after warmup misses static CUDA Graph pool allocations in `peak_vram_gb`; use `peak_reserved_gb` (or record peak before reset) for Rung-2 VRAM.
+
+---
+
+## 4. Phase 1 H200 Smoke Results (`Job 12837745`) & Analytical Roofline
+
+All 3 graphs passed CSR symmetry verification, `csr_spmm` passed FP32/BF16 parity with **0 graph breaks**, and `nsys` recorded **0.00% unclassified GPU kernels**.
+
+### 4.1 `DIFFormer-s` on `ogbn-arxiv` (Rung 2 Compiled, Measured)
+- **`bench` Step Time:** `amp_bf16` = `14.63 ms` (`4.89 ms` fwd) · pure `bf16` = `14.41 ms` (`4.76 ms` fwd) — only a `1.5%` precision gap.
+- **`nsys` Audit (`amp_bf16` Rung 2, `--cuda-graph-trace=node`):** `15.11 ms` wall, `14.41 ms` GPU active, `0.70 ms` (`4.64%`) host gap, `0.00%` unclassified. GPU split: `24.7%` dense GEMMs · `30.2%` `cuSPARSE` SpMM · `45.1%` elementwise/norm/reductions.
+
+### 4.2 Preliminary Single-Layer Microbenchmark (`ogbn-arxiv`, $D=256$, Measured)
+*Caveat: Isolated-layer timing includes ~0.04 ms/tensor CUDA Graph buffer copies (`4 × 3.67 = 14.68 ms > 14.63 ms` full step, and compiled `spmm` `1.09 ms` > eager `0.95 ms`). Treat as directional (~±10%) until replaced by `(8L − 4L) / 4`.*
+
+| Model | Rung | Precision | Layer | Bare SpMM | Projections | Remainder (`%`) |
+|---|---|---|---:|---:|---:|---:|
+| **`DIFFormer-s`** (4L) | 1 (eager) | `amp_bf16` | `9.72 ms` | `0.95 ms` | `1.15 ms` | `7.62 ms` (78%) |
+| **`DIFFormer-s`** (4L) | 1 (eager) | `bf16` | `9.03 ms` | `0.95 ms` | `0.93 ms` | `7.15 ms` (79%) |
+| **`DIFFormer-s`** (4L) | 2 (compiled) | `amp_bf16` | `3.67 ms` *(2.65× vs. R1)* | `1.08 ms` | `1.05 ms` | `1.54 ms` (42%) |
+| **`DIFFormer-s`** (4L) | 2 (compiled) | `bf16` | `3.35 ms` *(2.70× vs. R1)* | `1.09 ms` | `0.88 ms` | `1.38 ms` (41%) |
+| `Polynormer-GCN` (7L) | 2 (compiled) | `bf16` | `2.48 ms` | `1.09 ms` | `0.86 ms` | `0.53 ms` (21%) |
+| `SGFormer` (3L GCN) | 2 (compiled) | `bf16` | `1.77 ms` | `1.09 ms` | `0.37 ms` | `0.31 ms` (18%) |
+
+### 4.3 Analytical Byte & FLOP Roofline Model (Replacing the Heuristic "Fusion Ceiling")
+Dividing `layer / (spmm + proj)` is **not** a true roofline ceiling: it omits backward QKV recomputation and the second backward reduction pass (`dKV`, norm gradients), while treating current bandwidth-limited GEMMs (~40% of peak) as fixed.
+
+For one **fused `DIFFormerLayer` (forward + backward)** on `ogbn-arxiv` ($N = 169\text{K}, D = 256, \text{BF16}$):
+- **Compute floor:** ~19 GEMM equivalents of size $2ND^2$ (including backward QKV recomputation) ≈ **420 GFLOP** → **~0.42 ms** at H200 BF16 peak.
+- **HBM traffic floor:** Reading/writing `h`, `A_csr`, fused `Q/K/V` passes, pre-dropout `LN(y)`, and gradients across 2 forward + 2 backward passes ≈ **~2.0 GB** → **~0.42–0.50 ms** at 4.1–4.8 TB/s HBM3e.
+- **Implication:** The true physics lower bound is **~0.5 ms/layer** vs. **3.35 ms/layer** today—meaning headroom may exceed `1.70×` once GEMMs, SpMM, and epilogues are co-designed. We will formalize this exact byte/FLOP model and validate it against empirical STREAM/Gather calibration + `H100→H200` scaling (and `ncu` DRAM byte counters if an unlocked GPU becomes available).
+
+### 4.4 `ogbn-products` VRAM Gate (`D=256`, H200 140 GB)
+- **Measured (Rung 1 Eager `amp_bf16`, 1H):** `DIFFormer-s` `817 ms/step`, `92.4 GB` alloc (`98.6 GB` res); `SGFormer` `373 ms/step`, `57.8 GB`; `Polynormer-GCN` `917 ms/step`, `122.5 GB`; unfused `Polynormer-GAT` and `Exphormer` **OOM on 140 GB H200**.
+- **Projected `DIFFormer-s` VRAM Audit** *(from `saved_tensors_hooks` + `aot_eager` min-cut at $N=10\text{K}$, scaled to $2.45\text{M}$; awaiting real H200 Rung-2 confirmation in `h200_phase1.sbatch`)*:
+  - Fixing eager `vector_norm` (`dtype=torch.float32`, no full FP32 copy): eager drops to **`78.3 GB` (`amp_bf16`, projected)** / **`53.5 GB` (`bf16`, projected)**.
+  - **`torch.compile` min-cut (4L/1H, projected):** **`~63 GB` (`amp_bf16`) / `~55 GB` (`bf16`)** — fits on 80 GB H100.
+  - **`torch.utils.checkpoint` (4L/1H `bf16`, projected):** **`~31 GB`** (re-runs SpMM in backward).
+  - **Compiled OOM regimes (`bf16`, projected):** **`8L/1H` (`~105 GB` → OOMs on 80 GB H100)** and **`4L/4H` (`~150+ GB` → OOMs on 140 GB H200)** vs. **`~24–28 GB` (4L/1H)** / **`~35–45 GB` (8L/1H or 4L/4H)** with zero-SpMM-recomputation fusion.
+
+---
+
+## 5. Phase 2 Kernel Design (`DIFFormerLayer` — For Paper 2: PPoPP '28)
+
+Build primarily in **CUDA C++** (wired as a `torch.library` C++ extension) in two clean stages—first a **portable CUDA C++ implementation** (runs on `A100`/`H100`/`H200`/`B200` to verify backward math, VRAM, and the byte model quickly), then **Hopper `WGMMA`/`TMA` PTX specialization (`sm_90a`)** for the SpMM inner loop:
+1. **Pass 1 (Fused QKV + Global Summaries):** Single `Linear(D, 3*D)` (`192 FLOP/Byte`) + fused reductions for `||Q||_2`, `||K||_2`, `k_mean`, `v_mean`, and `KV = (K^T V)/N` (128 KB).
+2. **Pass 2 (Fused Local SpMM + Global Attention + Epilogue):** SpMM (`A @ V`) fused in-register with global attention `(Q·KV + v_mean)/(Q·k_mean + 1)`, branch blend, residual add, `LayerNorm`, and `Dropout` — writing only the final layer output (and pre-dropout `LN(y)` for backward).
+3. **Two-Pass Zero-SpMM-Recomputation Backward:**
+   - **Dropout-after-LayerNorm constraint:** Because `Dropout` zeroes dropped entries after `LayerNorm`, backward **cannot** invert `LayerNorm` from post-dropout output. Save **pre-dropout `LN(y)`** (or `y`) + `rstd` and regenerate the dropout mask from its Philox RNG seed.
+   - Backward Pass 1 computes `LN`/residual/blend gradients + whole-graph reduction gradients (`dKV`, `dk_mean`, `dv_mean`, norm grads) and runs `A^T @ dY` SpMM (never needing forward `gcn_out`).
+   - Backward Pass 2 finishes `dQ`, `dK`, `dV` and weight gradients (with optional QKV recomputation vs. saving traded against VRAM).
+
+---
+
+## 6. Execution Checklist
+
+### Track A — Characterization Paper (**IISWC '27**, ~May 2027)
+- [ ] Finish running `h200_phase1.sbatch` (`ogbn-arxiv`, `reddit`, `ogbn-products`) and write a script to auto-generate all doc tables from JSONL/CSV.
+- [ ] Replace isolated `microbench` with **`(8L − 4L) / 4`** per-layer accounting + real `nsys` phase splits (`Forward` / `Backward` / `Optimizer`), passing additive closure for every precision.
+- [ ] Add `calibrate_gpu.py` (empirical STREAM Copy, Random-Gather L2-cliff, GNN-shape BF16 GEMM, launch floor) + analytical HBM byte/FLOP roofline model.
+- [ ] Add strong baselines: combined `W_qkv`, `AdamW(fused=True)`, tuned/cached `cuSPARSE`, selective checkpointing + memory-efficient `LayerNorm`.
+- [ ] Run **`BatchNorm` vs. `LayerNorm` accuracy ablation** on `SGFormer` and `Polynormer` (`ogbn-arxiv` & `ogbn-products`).
+- [ ] Run controlled cross-generation baseline sweep across **A100, H100, H200 (Explorer), and B200 (AICR)** (testing the `H100→H200` bandwidth scaling and generational hypothesis).
+
+### Track B — Fused Kernel Paper (**PPoPP '28**, ~Aug 2027)
+- [ ] Implement fused forward + two-pass zero-SpMM-recomputation backward `DIFFormerLayer` in **portable CUDA C++** (`cp.async` + warp-shuffle `LayerNorm` + Philox `Dropout` via `torch.library` C++ extension); verify exact parity and byte-model predictions.
+- [ ] Validate new capability: train full-batch **8L/1H** and **4L/4H** `DIFFormer-s` on `ogbn-products` and compare accuracy vs. official mini-batch training.
+- [ ] Specialize the Pass-2 forward & Backward-Pass-1 SpMM inner loops with **Hopper `WGMMA`/`TMA` PTX** (compact `col_ids` + hub adaptive segmentation), verified via `nvcc --ptxas-options=-v` and `cuobjdump -sass`; generalize to `H=4`, `D ∈ {128, 256, 512}`, and `SGFormer`/`Polynormer` (LN or 2-pass BN per accuracy results).

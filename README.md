@@ -25,9 +25,9 @@ Measure where full-step training time (Forward + Backward + AdamW) and 140 GB HB
   - `2`: `torch.compile(mode="max-autotune", dynamic=False)` + CUDA Graphs + `amp_bf16` or pure `bf16`
 
 ### Key Smoke Results on H200 (`ogbn-arxiv` & `ogbn-products`)
-- **`DIFFormer-s` (`ogbn-arxiv`, Rung 2 compiled):** `14.63 ms/step` (`amp_bf16`) vs. `14.41 ms/step` (pure `bf16`), `4.64%` host gap, `0.00%` unclassified kernels — **75.3% of H200 GPU time is 0%-Tensor-Core** (`30.2%` cuSPARSE SpMM + `45.1%` unfused elementwise/norm/reductions).
-- **Single-layer fusion ceiling (Rung 2 pure `bf16`):** `DIFFormer-s` **`1.70×`** (`41.3%` glue, `73.7%` SpMM+glue) vs. `Polynormer-GCN` `1.27×` vs. `SGFormer` `1.21×` → locks in **`DIFFormer-s`** as the primary Phase-2 fused kernel target.
-- **`ogbn-products` VRAM gate (Rung 1 eager `amp_bf16`, 1 head):** `DIFFormer-s` uses **92.4 GB** (`817 ms/step`) and `Polynormer-GCN` uses **122.5 GB** (`917 ms/step`), while unfused `Polynormer-GAT` and `Exphormer` OOM on 140 GB H200. Even after `torch.compile` min-cut + pure `bf16`, `DIFFormer-s` still uses `~57 GB` (4L/1H) and OOMs on 80 GB / 140 GB GPUs at deeper (`8L`) or multi-head (`4H`) configs.
+- **`DIFFormer-s` (`ogbn-arxiv`, Rung 2 compiled):** `14.63 ms/step` (`amp_bf16`) vs. `14.41 ms/step` (pure `bf16`); `nsys` (`amp_bf16`) shows `4.64%` host gap, `0.00%` unclassified kernels, and `24.7%` dense GEMMs / `30.2%` `cuSPARSE` SpMM / `45.1%` elementwise+norm. At $D=256$, even dense GEMMs are HBM-bandwidth bound (`128 < 206 FLOP/Byte`), making unfused HBM round-trips the primary bottleneck.
+- **Preliminary isolated-layer timing (Rung 2 pure `bf16`):** `DIFFormer-s` (`3.35 ms`, `41%` remainder outside SpMM+QKV) vs. `Polynormer-GCN` (`2.48 ms`, `21%`) vs. `SGFormer` (`1.77 ms`, `18%`). *(To be replaced with `(8L − 4L) / 4` real-step per-layer accounting to remove ~±10% CUDA Graph input-copy bias.)*
+- **`ogbn-products` VRAM gate (Rung 1 eager `amp_bf16`, 1 head):** `DIFFormer-s` uses **92.4 GB** (`817 ms/step`) and `Polynormer-GCN` uses **122.5 GB** (`917 ms/step`), while unfused `Polynormer-GAT` and `Exphormer` OOM on 140 GB H200. Under `torch.compile` min-cut + pure `bf16`, 4L/1H `DIFFormer-s` drops to `~55 GB` (**projected**), OOMing on 80 GB / 140 GB GPUs at deeper (`8L`) or multi-head (`4H`) configs.
 
 ## Quickstart
 
