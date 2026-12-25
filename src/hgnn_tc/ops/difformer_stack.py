@@ -101,6 +101,32 @@ def near_backward(grad_near, graph):
     crow, col, val = graph
     return _csr_spmm_raw(crow, col, val, grad_near)
 
+@torch.no_grad()
+def divide_backward(grad_attn, top, bottom):
+    """send attention gradient back to top and bottom"""
+    grad_top = grad_attn / bottom.unsqueeze(1)
+    grad_bottom = (-(grad_top * top).sum(dim=1) / bottom)
+    return grad_top, grad_bottom
+
+@torch.no_grad()
+def summary_backward(h,conv,grad_attn,q_len,kv,k_mean,v_mean,block=65536):
+    """add up every node's gradient to summary"""
+    grad_kv = torch.zeros_like(kv)
+    grad_k_mean = torch.zeros_like(k_mean)
+    grad_v_mean = torch.zeros_like(v_mean)
+
+    for start in range(0, h.shape[0], block):
+        rows = h[start:start + block]
+        q = conv.wq(rows).float() / q_len
+        top = (q @ kv) + v_mean
+        bottom = q @ k_mean + 1
+        grad_top, grad_bottom = divide_backward(grad_attn[start:start + block], top, bottom)
+
+        grad_v_mean += grad_top.sum(dim=0) 
+        grad_kv += q.T @ grad_top
+        grad_k_mean += q.T @ grad_bottom
+    return grad_kv, grad_k_mean, grad_v_mean
+
 def _self_test():
     from hgnn_tc.models.difformer import DIFFormerConv
     from hgnn_tc.ops.csr_spmm import _make_random_sym_csr
@@ -169,6 +195,27 @@ def _self_test():
     (A @ v).backward(grad_near)
     assert torch.allclose(near_backward(grad_near, graph), v.grad, atol=1e-5), "V gradient differs"
     print("[difformer_stack] neighbour sum backward matches: OK")
+
+    # Test 8: undoing the division
+    top = torch.randn(1000, 256, requires_grad=True)               # random numbers
+    bottom = (torch.rand(1000) + 0.5).requires_grad_(True)         # random, from 0.5 to 1.5
+    (top / bottom.unsqueeze(1)).backward(g)
+    grad_top, grad_bottom = divide_backward(g, top, bottom)
+    assert torch.allclose(grad_top, top.grad, atol=1e-4), "top gradient differs"
+    assert torch.allclose(grad_bottom, bottom.grad, atol=1e-4), "bottom gradient differs"
+    print("[difformer_stack] divide backward matches: OK")
+
+    # Test 9: gradients for the summary
+    q_len, kv, k_mean, v_mean = build_summary(h, conv, block=64)
+    for t in (kv, k_mean, v_mean):
+        t.requires_grad_(True)
+    q = (conv.wq(h) / q_len).detach()
+    ((q @ kv + v_mean) / (q @ k_mean + 1).unsqueeze(1)).backward(g)
+    grad_kv, grad_k_mean, grad_v_mean = summary_backward(h, conv, g, q_len, kv, k_mean, v_mean, block=64)
+    assert torch.allclose(grad_kv, kv.grad, atol=1e-4), "kv gradient differs"
+    assert torch.allclose(grad_k_mean, k_mean.grad, atol=1e-4), "k_mean gradient differs"
+    assert torch.allclose(grad_v_mean, v_mean.grad, atol=1e-4), "v_mean gradient differs"
+    print("[difformer_stack] summary backward matches: OK")
 
 if __name__ == "__main__":
     _self_test()
