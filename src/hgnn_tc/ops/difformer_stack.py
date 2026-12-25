@@ -86,6 +86,21 @@ def norm_backward(g, x_hat, spread, norm):
     grad_bias = g.sum(dim=0)
     return grad_mixed, grad_weight, grad_bias
 
+@torch.no_grad()
+def mix_backward(grad_mixed, w, alpha):
+    """share gradient between attention, neighbours and old h"""
+    grad_blend = alpha * grad_mixed
+    grad_h = (1 - alpha) * grad_mixed
+    grad_near = w * grad_blend
+    grad_attn = (1 - w) * grad_blend
+    return grad_attn, grad_near, grad_h
+
+@torch.no_grad()
+def near_backward(grad_near, graph):
+    """send nthe neighbour gradient back to values"""
+    crow, col, val = graph
+    return _csr_spmm_raw(crow, col, val, grad_near)
+
 def _self_test():
     from hgnn_tc.models.difformer import DIFFormerConv
     from hgnn_tc.ops.csr_spmm import _make_random_sym_csr
@@ -138,6 +153,22 @@ def _self_test():
     assert torch.allclose(grad_weight, norm.weight.grad, atol=1e-4), "weight gradient differs"
     assert torch.allclose(grad_bias, norm.bias.grad, atol=1e-4), "bias gradient differs"
     print("[difformer_stack] LayerNorm backward matches: OK")
+
+    # Test 6: sharing out the gradient
+    w, alpha = 0.8, 0.7      # 0.7 on purpose, so alpha and 1 - alpha differ
+    attn, near, old_h = (torch.randn(1000, 256, requires_grad=True) for _ in range(3))
+    (alpha * (w * near + (1 - w) * attn) + (1 - alpha) * old_h).backward(g)
+    grad_attn, grad_near, grad_h = mix_backward(g, w, alpha)
+    assert torch.allclose(grad_attn, attn.grad, atol=1e-5), "attn gradient differs"
+    assert torch.allclose(grad_near, near.grad, atol=1e-5), "near gradient differs"
+    assert torch.allclose(grad_h, old_h.grad, atol=1e-5), "h gradient differs"
+    print("[difformer_stack] mix backward matches: OK")
+
+    # Test 7: neighbour sum going backward
+    v = torch.randn(1000, 256, requires_grad=True)
+    (A @ v).backward(grad_near)
+    assert torch.allclose(near_backward(grad_near, graph), v.grad, atol=1e-5), "V gradient differs"
+    print("[difformer_stack] neighbour sum backward matches: OK")
 
 if __name__ == "__main__":
     _self_test()
